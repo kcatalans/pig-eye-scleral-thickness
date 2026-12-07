@@ -3,6 +3,5 @@ numpy
 pandas
 Pillow
 opencv-python-headless
-scikit-image
 scipy
 plotly
