@@ -1,11 +1,13 @@
 import io
+import math
 
-import cv2
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import streamlit as st
-from PIL import Image
+from PIL import Image, ImageDraw
+from scipy.interpolate import splprep, splev
+from streamlit_drawable_canvas import st_canvas
 
 
 # ============================================================
@@ -13,480 +15,1097 @@ from PIL import Image
 # ============================================================
 
 st.set_page_config(
-    page_title="Sclera Thickness Analysis",
+    page_title="Sclera Boundary Thickness Analysis",
     page_icon="🔬",
     layout="wide",
 )
 
 
 # ============================================================
-# IMAGE FUNCTIONS
+# CONSTANTS
+# ============================================================
+
+OUTER_COLOR = "#FFFF00"
+INNER_COLOR = "#FF00FF"
+NORMAL_COLOR = "#00BFFF"
+
+MAX_CANVAS_WIDTH = 900
+MAX_CANVAS_HEIGHT = 750
+
+
+# ============================================================
+# GENERAL HELPERS
 # ============================================================
 
 def load_image(uploaded_file):
     """
-    Load uploaded image and return RGB and grayscale versions.
+    Load an uploaded image and convert it to RGB.
     """
-    image = Image.open(uploaded_file).convert("RGB")
-    rgb = np.array(image)
-    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-
-    return rgb, gray
+    return Image.open(uploaded_file).convert("RGB")
 
 
-def crop_image(image, x_start, x_end, y_start, y_end):
+def crop_pil_image(image, x_start, x_end, y_start, y_end):
     """
-    Crop image using pixel coordinates.
+    Crop a PIL image using pixel coordinates.
     """
-    return image[y_start:y_end, x_start:x_end]
-
-
-def preprocess_image(
-    gray_image,
-    blur_size,
-    clahe_clip_limit,
-    clahe_grid_size,
-):
-    """
-    Reduce noise and improve local contrast.
-    """
-    processed = gray_image.copy()
-
-    if blur_size > 1:
-        if blur_size % 2 == 0:
-            blur_size += 1
-
-        processed = cv2.GaussianBlur(
-            processed,
-            (blur_size, blur_size),
-            0,
-        )
-
-    clahe = cv2.createCLAHE(
-        clipLimit=clahe_clip_limit,
-        tileGridSize=(clahe_grid_size, clahe_grid_size),
-    )
-
-    processed = clahe.apply(processed)
-
-    return processed
-
-
-def apply_threshold(processed_image, threshold_value):
-    """
-    Convert the processed image to a binary tissue mask.
-
-    Lower thresholds include more of the darker scleral tissue.
-    """
-    _, mask = cv2.threshold(
-        processed_image,
-        threshold_value,
-        255,
-        cv2.THRESH_BINARY,
-    )
-
-    return mask
-
-
-def clean_binary_mask(
-    mask,
-    close_kernel_size,
-    close_iterations,
-    open_kernel_size,
-    open_iterations,
-):
-    """
-    Morphological closing joins nearby tissue regions.
-    Opening removes small isolated bright objects.
-    """
-    cleaned = mask.copy()
-
-    if close_kernel_size > 1:
-        close_kernel = cv2.getStructuringElement(
-            cv2.MORPH_ELLIPSE,
-            (close_kernel_size, close_kernel_size),
-        )
-
-        cleaned = cv2.morphologyEx(
-            cleaned,
-            cv2.MORPH_CLOSE,
-            close_kernel,
-            iterations=close_iterations,
-        )
-
-    if open_kernel_size > 1:
-        open_kernel = cv2.getStructuringElement(
-            cv2.MORPH_ELLIPSE,
-            (open_kernel_size, open_kernel_size),
-        )
-
-        cleaned = cv2.morphologyEx(
-            cleaned,
-            cv2.MORPH_OPEN,
-            open_kernel,
-            iterations=open_iterations,
-        )
-
-    return cleaned
-
-
-def keep_tissue_component(
-    mask,
-    left_fraction,
-    minimum_area,
-):
-    """
-    Identify connected components and retain the largest component
-    that intersects the left-side search region.
-
-    This is intended to keep the continuous scleral structure while
-    rejecting disconnected structures farther to the right.
-    """
-    number_labels, labels, stats, centroids = (
-        cv2.connectedComponentsWithStats(
-            mask,
-            connectivity=8,
+    return image.crop(
+        (
+            int(x_start),
+            int(y_start),
+            int(x_end),
+            int(y_end),
         )
     )
 
-    result = np.zeros_like(mask)
 
-    if number_labels <= 1:
-        return result, None
+def calculate_display_size(image_width, image_height):
+    """
+    Scale an image for display while preserving aspect ratio.
+    """
+    width_scale = MAX_CANVAS_WIDTH / image_width
+    height_scale = MAX_CANVAS_HEIGHT / image_height
 
-    height, width = mask.shape
+    scale = min(
+        width_scale,
+        height_scale,
+        1.0,
+    )
 
-    left_limit = max(
+    display_width = max(
         1,
-        int(width * left_fraction),
+        int(round(image_width * scale)),
     )
 
-    candidates = []
+    display_height = max(
+        1,
+        int(round(image_height * scale)),
+    )
 
-    for label in range(1, number_labels):
+    return display_width, display_height, scale
 
-        area = stats[label, cv2.CC_STAT_AREA]
 
-        if area < minimum_area:
+def pil_image_to_png_bytes(image):
+    """
+    Convert a PIL image to downloadable PNG bytes.
+    """
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+# ============================================================
+# FABRIC.JS / CANVAS PATH EXTRACTION
+# ============================================================
+
+def extract_points_from_fabric_path(path_data):
+    """
+    Extract visible path points from a Fabric.js path.
+
+    A freehand line can contain commands such as:
+    M, L, Q and C.
+
+    For Q and C commands, the final endpoint is retained.
+    """
+    points = []
+
+    if path_data is None:
+        return points
+
+    for command in path_data:
+        if not command:
             continue
 
-        component = labels == label
+        command_type = str(command[0]).upper()
 
-        touches_left = np.any(
-            component[:, :left_limit]
+        try:
+            if command_type in ["M", "L"]:
+                if len(command) >= 3:
+                    points.append(
+                        (
+                            float(command[-2]),
+                            float(command[-1]),
+                        )
+                    )
+
+            elif command_type == "Q":
+                if len(command) >= 5:
+                    points.append(
+                        (
+                            float(command[-2]),
+                            float(command[-1]),
+                        )
+                    )
+
+            elif command_type == "C":
+                if len(command) >= 7:
+                    points.append(
+                        (
+                            float(command[-2]),
+                            float(command[-1]),
+                        )
+                    )
+
+        except (TypeError, ValueError):
+            continue
+
+    return points
+
+
+def transform_fabric_points(
+    points,
+    fabric_object,
+):
+    """
+    Apply the Fabric.js object's translation and scale.
+
+    Freehand paths normally have pathOffset, left, top,
+    scaleX and scaleY properties.
+    """
+    if len(points) == 0:
+        return np.empty((0, 2), dtype=float)
+
+    left = float(
+        fabric_object.get("left", 0.0)
+    )
+
+    top = float(
+        fabric_object.get("top", 0.0)
+    )
+
+    scale_x = float(
+        fabric_object.get("scaleX", 1.0)
+    )
+
+    scale_y = float(
+        fabric_object.get("scaleY", 1.0)
+    )
+
+    path_offset = fabric_object.get(
+        "pathOffset",
+        {
+            "x": 0.0,
+            "y": 0.0,
+        },
+    )
+
+    offset_x = float(
+        path_offset.get("x", 0.0)
+    )
+
+    offset_y = float(
+        path_offset.get("y", 0.0)
+    )
+
+    transformed = []
+
+    for x_value, y_value in points:
+        transformed_x = (
+            left
+            + (x_value - offset_x) * scale_x
         )
 
-        if touches_left:
-            candidates.append(
-                {
-                    "label": label,
-                    "area": int(area),
-                    "x": int(
-                        stats[label, cv2.CC_STAT_LEFT]
-                    ),
-                    "y": int(
-                        stats[label, cv2.CC_STAT_TOP]
-                    ),
-                    "width": int(
-                        stats[label, cv2.CC_STAT_WIDTH]
-                    ),
-                    "height": int(
-                        stats[label, cv2.CC_STAT_HEIGHT]
-                    ),
-                    "centroid_x": float(
-                        centroids[label][0]
-                    ),
-                    "centroid_y": float(
-                        centroids[label][1]
-                    ),
-                }
+        transformed_y = (
+            top
+            + (y_value - offset_y) * scale_y
+        )
+
+        transformed.append(
+            (
+                transformed_x,
+                transformed_y,
+            )
+        )
+
+    return np.asarray(
+        transformed,
+        dtype=float,
+    )
+
+
+def remove_consecutive_duplicate_points(points):
+    """
+    Remove sequential duplicate or nearly duplicate points.
+    """
+    if points is None or len(points) == 0:
+        return np.empty((0, 2), dtype=float)
+
+    cleaned = [points[0]]
+
+    for point in points[1:]:
+        distance = np.linalg.norm(
+            point - cleaned[-1]
+        )
+
+        if distance > 0.25:
+            cleaned.append(point)
+
+    return np.asarray(
+        cleaned,
+        dtype=float,
+    )
+
+
+def extract_boundary_from_canvas(
+    canvas_json,
+    display_to_original_scale_x,
+    display_to_original_scale_y,
+):
+    """
+    Extract a boundary from all freehand paths on one canvas.
+
+    Multiple strokes are permitted. Strokes are ordered and connected
+    according to their nearest endpoints.
+    """
+    if canvas_json is None:
+        return np.empty((0, 2), dtype=float)
+
+    objects = canvas_json.get(
+        "objects",
+        [],
+    )
+
+    path_segments = []
+
+    for fabric_object in objects:
+        if fabric_object.get("type") != "path":
+            continue
+
+        raw_points = extract_points_from_fabric_path(
+            fabric_object.get("path")
+        )
+
+        transformed_points = transform_fabric_points(
+            raw_points,
+            fabric_object,
+        )
+
+        transformed_points = (
+            remove_consecutive_duplicate_points(
+                transformed_points
+            )
+        )
+
+        if len(transformed_points) >= 2:
+            path_segments.append(
+                transformed_points
             )
 
-    if not candidates:
-        return result, None
+    if len(path_segments) == 0:
+        return np.empty((0, 2), dtype=float)
 
-    selected = max(
-        candidates,
-        key=lambda item: item["area"],
+    ordered_points = path_segments.pop(0)
+
+    while len(path_segments) > 0:
+        current_end = ordered_points[-1]
+
+        best_index = None
+        best_reverse = False
+        best_distance = np.inf
+
+        for index, segment in enumerate(
+            path_segments
+        ):
+            distance_to_start = np.linalg.norm(
+                current_end - segment[0]
+            )
+
+            distance_to_end = np.linalg.norm(
+                current_end - segment[-1]
+            )
+
+            if distance_to_start < best_distance:
+                best_distance = distance_to_start
+                best_index = index
+                best_reverse = False
+
+            if distance_to_end < best_distance:
+                best_distance = distance_to_end
+                best_index = index
+                best_reverse = True
+
+        next_segment = path_segments.pop(
+            best_index
+        )
+
+        if best_reverse:
+            next_segment = next_segment[::-1]
+
+        ordered_points = np.vstack(
+            [
+                ordered_points,
+                next_segment,
+            ]
+        )
+
+    ordered_points = (
+        remove_consecutive_duplicate_points(
+            ordered_points
+        )
     )
 
-    result[
-        labels == selected["label"]
-    ] = 255
+    original_points = ordered_points.copy()
 
-    return result, selected
-
-
-def fill_internal_holes(mask):
-    """
-    Fill enclosed gaps inside the selected tissue component.
-    """
-    if np.count_nonzero(mask) == 0:
-        return mask
-
-    flood = mask.copy()
-
-    flood_mask = np.zeros(
-        (
-            mask.shape[0] + 2,
-            mask.shape[1] + 2,
-        ),
-        dtype=np.uint8,
+    original_points[:, 0] *= (
+        display_to_original_scale_x
     )
 
-    cv2.floodFill(
-        flood,
-        flood_mask,
-        (0, 0),
-        255,
+    original_points[:, 1] *= (
+        display_to_original_scale_y
     )
 
-    inverted = cv2.bitwise_not(flood)
-
-    filled = mask | inverted
-
-    return filled
+    return original_points
 
 
 # ============================================================
-# THICKNESS MEASUREMENT
+# BOUNDARY PROCESSING
 # ============================================================
 
-def measure_thickness(
-    mask,
-    microns_per_pixel,
-    row_step,
-    top_exclusion_fraction,
-    bottom_exclusion_fraction,
+def cumulative_arc_length(points):
+    """
+    Calculate cumulative distance along a polyline.
+    """
+    if len(points) < 2:
+        return np.zeros(len(points))
+
+    segment_lengths = np.linalg.norm(
+        np.diff(points, axis=0),
+        axis=1,
+    )
+
+    return np.concatenate(
+        [
+            [0.0],
+            np.cumsum(segment_lengths),
+        ]
+    )
+
+
+def resample_polyline(points, number_of_points):
+    """
+    Resample a polyline uniformly by arc length.
+    """
+    if len(points) < 2:
+        return points.copy()
+
+    arc_length = cumulative_arc_length(points)
+
+    total_length = arc_length[-1]
+
+    if total_length <= 0:
+        return points.copy()
+
+    target_distances = np.linspace(
+        0,
+        total_length,
+        number_of_points,
+    )
+
+    resampled_x = np.interp(
+        target_distances,
+        arc_length,
+        points[:, 0],
+    )
+
+    resampled_y = np.interp(
+        target_distances,
+        arc_length,
+        points[:, 1],
+    )
+
+    return np.column_stack(
+        [
+            resampled_x,
+            resampled_y,
+        ]
+    )
+
+
+def smooth_boundary(
+    points,
+    smoothing_strength,
+    number_of_output_points=1500,
 ):
     """
-    Measure horizontal scleral thickness at multiple vertical positions.
+    Fit a smooth parametric B-spline to a manually drawn boundary.
 
-    This first version assumes the tissue profile is approximately
-    vertical, as in the example image.
+    The curve is parameterized by cumulative arc length, so the method
+    does not assume the boundary can be expressed as x(y) or y(x).
     """
-    height, width = mask.shape
-
-    start_row = int(
-        height * top_exclusion_fraction
+    points = remove_consecutive_duplicate_points(
+        points
     )
 
-    end_row = int(
-        height * (
-            1.0 - bottom_exclusion_fraction
+    if len(points) < 4:
+        raise ValueError(
+            "At least four distinct boundary points are required."
         )
+
+    resampled_input = resample_polyline(
+        points,
+        min(
+            max(len(points), 80),
+            500,
+        ),
     )
 
-    measurements = []
+    if len(resampled_input) < 4:
+        raise ValueError(
+            "The boundary does not contain enough distinct points."
+        )
 
-    for y in range(
-        start_row,
-        end_row,
-        row_step,
+    spline_degree = min(
+        3,
+        len(resampled_input) - 1,
+    )
+
+    smoothing_parameter = (
+        float(smoothing_strength)
+        * len(resampled_input)
+    )
+
+    spline, parameter = splprep(
+        [
+            resampled_input[:, 0],
+            resampled_input[:, 1],
+        ],
+        s=smoothing_parameter,
+        k=spline_degree,
+    )
+
+    dense_parameter = np.linspace(
+        0.0,
+        1.0,
+        number_of_output_points,
+    )
+
+    x_smooth, y_smooth = splev(
+        dense_parameter,
+        spline,
+    )
+
+    dx, dy = splev(
+        dense_parameter,
+        spline,
+        der=1,
+    )
+
+    curve = np.column_stack(
+        [
+            x_smooth,
+            y_smooth,
+        ]
+    )
+
+    derivatives = np.column_stack(
+        [
+            dx,
+            dy,
+        ]
+    )
+
+    return curve, derivatives
+
+
+def normalize_vectors(vectors):
+    """
+    Normalize a collection of two-dimensional vectors.
+    """
+    magnitudes = np.linalg.norm(
+        vectors,
+        axis=1,
+        keepdims=True,
+    )
+
+    magnitudes[
+        magnitudes < 1e-12
+    ] = 1.0
+
+    return vectors / magnitudes
+
+
+def calculate_normals(derivatives):
+    """
+    Calculate local normal vectors from curve derivatives.
+
+    For tangent (dx, dy), a normal is (-dy, dx).
+    """
+    normals = np.column_stack(
+        [
+            -derivatives[:, 1],
+            derivatives[:, 0],
+        ]
+    )
+
+    return normalize_vectors(normals)
+
+
+# ============================================================
+# LINE AND CURVE INTERSECTION
+# ============================================================
+
+def cross_product_2d(vector_a, vector_b):
+    """
+    Two-dimensional scalar cross product.
+    """
+    return (
+        vector_a[0] * vector_b[1]
+        - vector_a[1] * vector_b[0]
+    )
+
+
+def intersect_infinite_line_with_segment(
+    line_origin,
+    line_direction,
+    segment_start,
+    segment_end,
+):
+    """
+    Intersect an infinite line with a finite line segment.
+
+    Infinite line:
+        line_origin + t * line_direction
+
+    Segment:
+        segment_start + u * (segment_end - segment_start)
+
+    Returns:
+        t, u, intersection point
+
+    or None when no valid segment intersection exists.
+    """
+    segment_direction = (
+        segment_end - segment_start
+    )
+
+    denominator = cross_product_2d(
+        line_direction,
+        segment_direction,
+    )
+
+    if abs(denominator) < 1e-12:
+        return None
+
+    difference = (
+        segment_start - line_origin
+    )
+
+    t_value = (
+        cross_product_2d(
+            difference,
+            segment_direction,
+        )
+        / denominator
+    )
+
+    u_value = (
+        cross_product_2d(
+            difference,
+            line_direction,
+        )
+        / denominator
+    )
+
+    if (
+        u_value < -1e-9
+        or u_value > 1.0 + 1e-9
     ):
+        return None
 
-        x_coordinates = np.where(
-            mask[y] > 0
-        )[0]
+    intersection_point = (
+        line_origin
+        + t_value * line_direction
+    )
 
-        if len(x_coordinates) < 2:
+    return (
+        float(t_value),
+        float(u_value),
+        intersection_point,
+    )
+
+
+def find_closest_curve_intersection(
+    line_origin,
+    normal_direction,
+    target_curve,
+    maximum_distance_pixels,
+):
+    """
+    Find the closest intersection between a local normal line
+    and the target boundary.
+
+    Both normal directions are allowed. This prevents the user from
+    needing to draw the boundaries in a specific left-to-right order.
+    """
+    best_result = None
+    best_absolute_distance = np.inf
+
+    for segment_index in range(
+        len(target_curve) - 1
+    ):
+        result = (
+            intersect_infinite_line_with_segment(
+                line_origin,
+                normal_direction,
+                target_curve[segment_index],
+                target_curve[
+                    segment_index + 1
+                ],
+            )
+        )
+
+        if result is None:
             continue
 
-        left_x = int(
-            x_coordinates[0]
+        t_value, _, intersection_point = result
+
+        absolute_distance = abs(t_value)
+
+        if absolute_distance < 1e-6:
+            continue
+
+        if (
+            absolute_distance
+            > maximum_distance_pixels
+        ):
+            continue
+
+        if (
+            absolute_distance
+            < best_absolute_distance
+        ):
+            best_absolute_distance = (
+                absolute_distance
+            )
+
+            best_result = {
+                "signed_distance_px": (
+                    float(t_value)
+                ),
+                "distance_px": float(
+                    absolute_distance
+                ),
+                "intersection": (
+                    intersection_point
+                ),
+                "target_segment_index": (
+                    segment_index
+                ),
+            }
+
+    return best_result
+
+
+# ============================================================
+# THICKNESS CALCULATION
+# ============================================================
+
+def calculate_normal_thickness(
+    reference_curve,
+    reference_derivatives,
+    target_curve,
+    micrometres_per_pixel,
+    measurement_spacing_pixels,
+    start_exclusion_fraction,
+    end_exclusion_fraction,
+    maximum_distance_pixels,
+    maximum_normal_angle_deviation,
+):
+    """
+    Measure the distance from the reference boundary to the target
+    boundary along local normals to the reference boundary.
+    """
+    reference_arc_length = cumulative_arc_length(
+        reference_curve
+    )
+
+    total_reference_length = (
+        reference_arc_length[-1]
+    )
+
+    if total_reference_length <= 0:
+        return pd.DataFrame()
+
+    start_distance = (
+        total_reference_length
+        * start_exclusion_fraction
+    )
+
+    end_distance = (
+        total_reference_length
+        * (
+            1.0
+            - end_exclusion_fraction
+        )
+    )
+
+    if end_distance <= start_distance:
+        return pd.DataFrame()
+
+    measurement_distances = np.arange(
+        start_distance,
+        end_distance
+        + measurement_spacing_pixels * 0.5,
+        measurement_spacing_pixels,
+    )
+
+    normals = calculate_normals(
+        reference_derivatives
+    )
+
+    rows = []
+
+    previous_normal = None
+
+    for measurement_number, arc_position in enumerate(
+        measurement_distances,
+        start=1,
+    ):
+        curve_index = int(
+            np.argmin(
+                np.abs(
+                    reference_arc_length
+                    - arc_position
+                )
+            )
         )
 
-        right_x = int(
-            x_coordinates[-1]
+        reference_point = (
+            reference_curve[curve_index]
         )
 
-        thickness_pixels = (
-            right_x - left_x + 1
+        normal_vector = normals[curve_index]
+
+        if previous_normal is not None:
+            dot_product = float(
+                np.clip(
+                    np.dot(
+                        previous_normal,
+                        normal_vector,
+                    ),
+                    -1.0,
+                    1.0,
+                )
+            )
+
+            angle_change = math.degrees(
+                math.acos(
+                    abs(dot_product)
+                )
+            )
+
+            if (
+                angle_change
+                > maximum_normal_angle_deviation
+            ):
+                continue
+
+        intersection = (
+            find_closest_curve_intersection(
+                reference_point,
+                normal_vector,
+                target_curve,
+                maximum_distance_pixels,
+            )
         )
 
-        thickness_microns = (
-            thickness_pixels
-            * microns_per_pixel
+        if intersection is None:
+            continue
+
+        target_point = intersection[
+            "intersection"
+        ]
+
+        distance_pixels = intersection[
+            "distance_px"
+        ]
+
+        distance_micrometres = (
+            distance_pixels
+            * micrometres_per_pixel
         )
 
-        measurements.append(
+        signed_distance = intersection[
+            "signed_distance_px"
+        ]
+
+        directed_normal = normal_vector.copy()
+
+        if signed_distance < 0:
+            directed_normal *= -1.0
+
+        tangent_vector = (
+            reference_derivatives[
+                curve_index
+            ]
+        )
+
+        tangent_norm = np.linalg.norm(
+            tangent_vector
+        )
+
+        if tangent_norm > 0:
+            tangent_vector = (
+                tangent_vector
+                / tangent_norm
+            )
+
+        normal_tangent_angle = math.degrees(
+            math.acos(
+                np.clip(
+                    abs(
+                        np.dot(
+                            tangent_vector,
+                            directed_normal,
+                        )
+                    ),
+                    -1.0,
+                    1.0,
+                )
+            )
+        )
+
+        rows.append(
             {
-                "y_position_px": y,
-                "outer_boundary_x_px": left_x,
-                "inner_boundary_x_px": right_x,
-                "thickness_px": thickness_pixels,
-                "thickness_um": thickness_microns,
+                "measurement_number": (
+                    measurement_number
+                ),
+                "arc_position_px": float(
+                    arc_position
+                ),
+                "reference_x_px": float(
+                    reference_point[0]
+                ),
+                "reference_y_px": float(
+                    reference_point[1]
+                ),
+                "target_x_px": float(
+                    target_point[0]
+                ),
+                "target_y_px": float(
+                    target_point[1]
+                ),
+                "normal_x": float(
+                    directed_normal[0]
+                ),
+                "normal_y": float(
+                    directed_normal[1]
+                ),
+                "normal_tangent_angle_deg": (
+                    float(
+                        normal_tangent_angle
+                    )
+                ),
+                "thickness_px": float(
+                    distance_pixels
+                ),
+                "thickness_um": float(
+                    distance_micrometres
+                ),
             }
         )
 
-    return pd.DataFrame(measurements)
+        previous_normal = normal_vector
+
+    return pd.DataFrame(rows)
 
 
-# ============================================================
-# OUTLIER FILTER
-# ============================================================
-
-def filter_outliers(
-    dataframe,
+def filter_measurements_by_percentile(
+    measurements,
     lower_percentile,
     upper_percentile,
 ):
     """
-    Remove extreme thickness measurements using percentiles.
+    Optionally remove extreme thickness values.
     """
-    if dataframe.empty:
-        return dataframe, np.nan, np.nan
+    if measurements.empty:
+        return measurements.copy(), np.nan, np.nan
 
-    lower = np.percentile(
-        dataframe["thickness_um"],
+    lower_limit = np.percentile(
+        measurements["thickness_um"],
         lower_percentile,
     )
 
-    upper = np.percentile(
-        dataframe["thickness_um"],
+    upper_limit = np.percentile(
+        measurements["thickness_um"],
         upper_percentile,
     )
 
-    filtered = dataframe[
+    filtered = measurements[
         (
-            dataframe["thickness_um"]
-            >= lower
+            measurements["thickness_um"]
+            >= lower_limit
         )
         &
         (
-            dataframe["thickness_um"]
-            <= upper
+            measurements["thickness_um"]
+            <= upper_limit
         )
     ].copy()
 
-    return filtered, lower, upper
+    return (
+        filtered,
+        float(lower_limit),
+        float(upper_limit),
+    )
 
 
 # ============================================================
-# OVERLAY
+# ANNOTATED IMAGE
 # ============================================================
 
-def create_overlay(
-    rgb_image,
-    mask,
+def convert_array_points_to_tuples(points):
+    """
+    Convert NumPy points to integer tuples for Pillow drawing.
+    """
+    return [
+        (
+            int(round(point[0])),
+            int(round(point[1])),
+        )
+        for point in points
+    ]
+
+
+def create_annotated_image(
+    cropped_image,
+    outer_curve,
+    inner_curve,
     measurements,
     display_every,
 ):
     """
-    Create visual validation image.
-
-    Green:
-        detected continuous tissue
-
-    Yellow:
-        outer boundary measurement point
-
-    Magenta:
-        inner boundary measurement point
-
-    Blue:
-        local thickness measurement
+    Draw boundaries and normal measurements on the cropped image.
     """
-    overlay = rgb_image.copy()
+    annotated = cropped_image.copy()
 
-    green = np.zeros_like(
-        overlay
+    draw = ImageDraw.Draw(
+        annotated
     )
 
-    green[:, :, 1] = mask
+    if len(outer_curve) >= 2:
+        draw.line(
+            convert_array_points_to_tuples(
+                outer_curve
+            ),
+            fill=(255, 255, 0),
+            width=3,
+        )
 
-    overlay = cv2.addWeighted(
-        overlay,
-        1.0,
-        green,
-        0.30,
-        0,
-    )
-
-    contours, _ = cv2.findContours(
-        mask,
-        cv2.RETR_EXTERNAL,
-        cv2.CHAIN_APPROX_NONE,
-    )
-
-    cv2.drawContours(
-        overlay,
-        contours,
-        -1,
-        (0, 255, 0),
-        2,
-    )
+    if len(inner_curve) >= 2:
+        draw.line(
+            convert_array_points_to_tuples(
+                inner_curve
+            ),
+            fill=(255, 0, 255),
+            width=3,
+        )
 
     if not measurements.empty:
-
-        rows = measurements.iloc[
+        display_rows = measurements.iloc[
             ::display_every
         ]
 
-        for _, measurement in rows.iterrows():
-
-            y = int(
-                measurement[
-                    "y_position_px"
-                ]
+        for _, row in display_rows.iterrows():
+            reference_point = (
+                int(
+                    round(
+                        row[
+                            "reference_x_px"
+                        ]
+                    )
+                ),
+                int(
+                    round(
+                        row[
+                            "reference_y_px"
+                        ]
+                    )
+                ),
             )
 
-            left_x = int(
-                measurement[
-                    "outer_boundary_x_px"
-                ]
+            target_point = (
+                int(
+                    round(
+                        row[
+                            "target_x_px"
+                        ]
+                    )
+                ),
+                int(
+                    round(
+                        row[
+                            "target_y_px"
+                        ]
+                    )
+                ),
             )
 
-            right_x = int(
-                measurement[
-                    "inner_boundary_x_px"
-                ]
+            draw.line(
+                [
+                    reference_point,
+                    target_point,
+                ],
+                fill=(0, 191, 255),
+                width=2,
             )
 
-            cv2.line(
-                overlay,
-                (left_x, y),
-                (right_x, y),
-                (0, 100, 255),
-                1,
+            radius = 3
+
+            draw.ellipse(
+                [
+                    (
+                        reference_point[0]
+                        - radius,
+                        reference_point[1]
+                        - radius,
+                    ),
+                    (
+                        reference_point[0]
+                        + radius,
+                        reference_point[1]
+                        + radius,
+                    ),
+                ],
+                fill=(255, 255, 0),
             )
 
-            cv2.circle(
-                overlay,
-                (left_x, y),
-                3,
-                (255, 255, 0),
-                -1,
+            draw.ellipse(
+                [
+                    (
+                        target_point[0]
+                        - radius,
+                        target_point[1]
+                        - radius,
+                    ),
+                    (
+                        target_point[0]
+                        + radius,
+                        target_point[1]
+                        + radius,
+                    ),
+                ],
+                fill=(255, 0, 255),
             )
 
-            cv2.circle(
-                overlay,
-                (right_x, y),
-                3,
-                (255, 0, 255),
-                -1,
-            )
-
-    return overlay
+    return annotated
 
 
 # ============================================================
-# PROFILE PLOT
+# PLOTS
 # ============================================================
 
-def create_profile_plot(
-    measurements,
-):
-
-    fig, ax = plt.subplots(
+def create_thickness_profile_plot(measurements):
+    """
+    Plot thickness against distance along the reference boundary.
+    """
+    figure, axis = plt.subplots(
         figsize=(8, 4.5)
     )
 
     if not measurements.empty:
-
-        ax.plot(
+        axis.plot(
             measurements[
-                "y_position_px"
+                "arc_position_px"
             ],
             measurements[
                 "thickness_um"
@@ -500,7 +1119,7 @@ def create_profile_plot(
             "thickness_um"
         ].mean()
 
-        ax.axhline(
+        axis.axhline(
             mean_value,
             linestyle="--",
             linewidth=1.5,
@@ -510,80 +1129,133 @@ def create_profile_plot(
             ),
         )
 
-        ax.legend()
+        axis.legend()
 
-    ax.set_xlabel(
-        "Vertical position (pixels)"
+    axis.set_xlabel(
+        "Position along reference boundary (pixels)"
     )
 
-    ax.set_ylabel(
-        "Thickness (µm)"
+    axis.set_ylabel(
+        "Normal thickness (µm)"
     )
 
-    ax.set_title(
+    axis.set_title(
         "Scleral thickness profile"
     )
 
-    ax.grid(
+    axis.grid(
         alpha=0.25
     )
 
-    fig.tight_layout()
+    figure.tight_layout()
 
-    return fig
+    return figure
 
 
-# ============================================================
-# DOWNLOADABLE IMAGE
-# ============================================================
-
-def image_to_bytes(
-    image,
-):
-
-    pil_image = Image.fromarray(
-        image
+def create_distribution_plot(measurements):
+    """
+    Create thickness histogram.
+    """
+    figure, axis = plt.subplots(
+        figsize=(7, 4.5)
     )
 
-    buffer = io.BytesIO()
+    if not measurements.empty:
+        number_of_bins = min(
+            20,
+            max(
+                5,
+                int(
+                    np.sqrt(
+                        len(measurements)
+                    )
+                ),
+            ),
+        )
 
-    pil_image.save(
-        buffer,
-        format="PNG",
+        axis.hist(
+            measurements[
+                "thickness_um"
+            ],
+            bins=number_of_bins,
+            edgecolor="black",
+            alpha=0.8,
+        )
+
+        mean_value = measurements[
+            "thickness_um"
+        ].mean()
+
+        median_value = measurements[
+            "thickness_um"
+        ].median()
+
+        axis.axvline(
+            mean_value,
+            linestyle="--",
+            linewidth=1.5,
+            label=(
+                f"Mean = "
+                f"{mean_value:.1f} µm"
+            ),
+        )
+
+        axis.axvline(
+            median_value,
+            linestyle=":",
+            linewidth=1.5,
+            label=(
+                f"Median = "
+                f"{median_value:.1f} µm"
+            ),
+        )
+
+        axis.legend()
+
+    axis.set_xlabel(
+        "Normal thickness (µm)"
     )
 
-    return buffer.getvalue()
+    axis.set_ylabel(
+        "Number of measurements"
+    )
+
+    axis.set_title(
+        "Thickness distribution"
+    )
+
+    figure.tight_layout()
+
+    return figure
 
 
 # ============================================================
-# INTERFACE
+# APPLICATION TITLE
 # ============================================================
 
 st.title(
-    "Sclera Thickness Analysis"
+    "Sclera Boundary Thickness Analysis"
 )
 
 st.write(
     """
-    This application measures the thickness of the
-    **continuous bright and darker-grey scleral structure**.
-
-    Disconnected structures farther from the main tissue
-    are excluded from the measurement.
+    Draw the two tissue boundaries manually. The application measures
+    the distance between the boundaries along lines that are locally
+    **normal, or 90°, to the selected reference boundary**.
     """
 )
 
-st.warning(
+st.info(
     """
-    Always inspect the segmentation overlay before accepting
-    the calculated thickness. The green region should correspond
-    to the continuous tissue structure that you want to measure.
+    This method does not use brightness to decide the tissue thickness.
+    The yellow and magenta boundaries drawn by the user define exactly
+    what is measured.
     """
 )
 
 
 # ============================================================
-# FILE UPLOAD
+# SIDEBAR: IMAGE
 # ============================================================
 
 st.sidebar.header(
@@ -591,7 +1263,7 @@ st.sidebar.header(
 )
 
 uploaded_file = st.sidebar.file_uploader(
-    "Upload image",
+    "Upload TIFF, TIF, PNG, JPG or JPEG",
     type=[
         "tif",
         "tiff",
@@ -601,42 +1273,35 @@ uploaded_file = st.sidebar.file_uploader(
     ],
 )
 
-
 if uploaded_file is None:
-
     st.info(
-        "Upload an image to begin."
+        "Upload an image using the sidebar."
     )
 
     st.stop()
 
 
-rgb_image, gray_image = load_image(
+original_image = load_image(
     uploaded_file
 )
 
-image_height, image_width = (
-    gray_image.shape
+original_width, original_height = (
+    original_image.size
 )
-
-
-# ============================================================
-# IMAGE INFORMATION
-# ============================================================
 
 st.sidebar.write(
-    f"Image size: "
-    f"{image_width} × "
-    f"{image_height} pixels"
+    f"Original image: "
+    f"{original_width} × "
+    f"{original_height} pixels"
 )
 
 
 # ============================================================
-# CROP
+# SIDEBAR: CROP
 # ============================================================
 
 st.sidebar.header(
-    "2. Select analysis region"
+    "2. Crop analysis region"
 )
 
 use_full_image = st.sidebar.checkbox(
@@ -645,131 +1310,151 @@ use_full_image = st.sidebar.checkbox(
 )
 
 if use_full_image:
-
     x_start = 0
-    x_end = image_width
-
+    x_end = original_width
     y_start = 0
-    y_end = image_height
+    y_end = original_height
 
 else:
-
-    default_x_end = max(
-        1,
-        int(
-            image_width * 0.62
+    default_x_end = min(
+        original_width,
+        max(
+            1,
+            int(
+                original_width * 0.62
+            ),
         ),
     )
 
-    default_y_end = max(
-        1,
-        int(
-            image_height * 0.62
+    default_y_end = min(
+        original_height,
+        max(
+            1,
+            int(
+                original_height * 0.62
+            ),
         ),
     )
 
-    x_start, x_end = (
-        st.sidebar.slider(
-            "Horizontal crop",
+    x_start, x_end = st.sidebar.slider(
+        "Horizontal crop, x",
+        min_value=0,
+        max_value=original_width,
+        value=(
             0,
-            image_width,
-            (
-                0,
-                default_x_end,
-            ),
-        )
+            default_x_end,
+        ),
+        step=1,
     )
 
-    y_start, y_end = (
-        st.sidebar.slider(
-            "Vertical crop",
+    y_start, y_end = st.sidebar.slider(
+        "Vertical crop, y",
+        min_value=0,
+        max_value=original_height,
+        value=(
             0,
-            image_height,
-            (
-                0,
-                default_y_end,
-            ),
-        )
+            default_y_end,
+        ),
+        step=1,
     )
-
 
 if (
     x_end <= x_start
-    or
-    y_end <= y_start
+    or y_end <= y_start
 ):
-
     st.error(
-        "Invalid crop."
+        "The selected crop has no area."
     )
 
     st.stop()
 
 
-crop_rgb = crop_image(
-    rgb_image,
+cropped_image = crop_pil_image(
+    original_image,
     x_start,
     x_end,
     y_start,
     y_end,
 )
 
-crop_gray = crop_image(
-    gray_image,
-    x_start,
-    x_end,
-    y_start,
-    y_end,
+crop_width, crop_height = (
+    cropped_image.size
+)
+
+display_width, display_height, _ = (
+    calculate_display_size(
+        crop_width,
+        crop_height,
+    )
+)
+
+canvas_background = cropped_image.resize(
+    (
+        display_width,
+        display_height,
+    ),
+    Image.Resampling.LANCZOS,
+)
+
+display_to_original_scale_x = (
+    crop_width / display_width
+)
+
+display_to_original_scale_y = (
+    crop_height / display_height
 )
 
 
 # ============================================================
-# CALIBRATION
+# SIDEBAR: CALIBRATION
 # ============================================================
 
 st.sidebar.header(
     "3. Calibration"
 )
 
-calibration_method = (
-    st.sidebar.radio(
-        "Calibration method",
-        [
-            "Scale bar",
-            "µm per pixel",
-        ],
-    )
+calibration_method = st.sidebar.radio(
+    "Calibration method",
+    options=[
+        "Scale bar",
+        "Enter µm per pixel",
+    ],
 )
 
-
 if calibration_method == "Scale bar":
-
-    scale_um = st.sidebar.number_input(
-        "Scale bar length (µm)",
-        min_value=0.01,
-        value=300.0,
-        step=1.0,
-    )
-
-    scale_pixels = (
+    scale_bar_micrometres = (
         st.sidebar.number_input(
-            "Scale bar length (pixels)",
-            min_value=1.0,
-            value=95.0,
+            "Scale-bar value (µm)",
+            min_value=0.001,
+            value=300.0,
             step=1.0,
+            format="%.3f",
         )
     )
 
-    microns_per_pixel = (
-        scale_um
-        / scale_pixels
+    scale_bar_pixels = (
+        st.sidebar.number_input(
+            "Scale-bar length (pixels)",
+            min_value=0.001,
+            value=95.0,
+            step=1.0,
+            format="%.3f",
+            help=(
+                "Measure this in the original image, "
+                "not from a screenshot."
+            ),
+        )
+    )
+
+    micrometres_per_pixel = (
+        scale_bar_micrometres
+        / scale_bar_pixels
     )
 
 else:
-
-    microns_per_pixel = (
+    micrometres_per_pixel = (
         st.sidebar.number_input(
-            "µm per pixel",
+            "Calibration (µm/pixel)",
             min_value=0.000001,
             value=1.0,
             step=0.01,
@@ -777,309 +1462,353 @@ else:
         )
     )
 
-
 st.sidebar.metric(
-    "Calibration",
+    "Current calibration",
     (
-        f"{microns_per_pixel:.4f} "
+        f"{micrometres_per_pixel:.6f} "
         "µm/pixel"
     ),
 )
 
 
 # ============================================================
-# SEGMENTATION SETTINGS
+# SIDEBAR: CURVE SETTINGS
 # ============================================================
 
 st.sidebar.header(
-    "4. Tissue detection"
+    "4. Boundary settings"
+)
+
+drawing_width = st.sidebar.slider(
+    "Drawing-line width",
+    min_value=1,
+    max_value=10,
+    value=3,
+    step=1,
+)
+
+smoothing_strength = st.sidebar.slider(
+    "Boundary smoothing",
+    min_value=0.0,
+    max_value=100.0,
+    value=8.0,
+    step=0.5,
+    help=(
+        "Increase slightly if the normal lines jump because "
+        "of small hand-drawing irregularities."
+    ),
+)
+
+reference_boundary = st.sidebar.selectbox(
+    "Boundary defining the 90° normal",
+    options=[
+        "Outer boundary",
+        "Inner boundary",
+    ],
 )
 
 
-threshold_value = (
+# ============================================================
+# SIDEBAR: MEASUREMENT SETTINGS
+# ============================================================
+
+st.sidebar.header(
+    "5. Measurement settings"
+)
+
+measurement_spacing_pixels = (
     st.sidebar.slider(
-        "Brightness threshold",
-        0,
-        255,
-        65,
-        1,
-        help=(
-            "Decrease this value to include "
-            "more of the darker-grey sclera."
-        ),
+        "Spacing along reference boundary (pixels)",
+        min_value=1.0,
+        max_value=50.0,
+        value=8.0,
+        step=1.0,
     )
 )
 
-
-blur_size = st.sidebar.slider(
-    "Noise reduction",
-    1,
-    21,
-    5,
-    2,
-)
-
-
-clahe_strength = (
+start_exclusion_percent = (
     st.sidebar.slider(
-        "Contrast enhancement",
-        0.5,
-        10.0,
-        2.0,
-        0.1,
+        "Exclude start of boundary (%)",
+        min_value=0,
+        max_value=40,
+        value=5,
+        step=1,
     )
 )
 
-
-clahe_grid_size = (
+end_exclusion_percent = (
     st.sidebar.slider(
-        "Contrast grid size",
-        2,
-        32,
-        8,
-        1,
+        "Exclude end of boundary (%)",
+        min_value=0,
+        max_value=40,
+        value=5,
+        step=1,
     )
 )
 
-
-close_kernel = (
-    st.sidebar.slider(
-        "Connect tissue regions",
-        1,
-        51,
-        15,
-        2,
-        help=(
-            "Increase if the white and "
-            "darker-grey portions are "
-            "not connected."
-        ),
-    )
-)
-
-
-close_iterations = (
-    st.sidebar.slider(
-        "Connection strength",
-        1,
-        5,
-        2,
-        1,
-    )
-)
-
-
-open_kernel = (
-    st.sidebar.slider(
-        "Remove small bright objects",
-        1,
-        31,
-        3,
-        2,
-    )
-)
-
-
-open_iterations = (
-    st.sidebar.slider(
-        "Noise removal strength",
-        1,
-        5,
-        1,
-        1,
-    )
-)
-
-
-left_region_percent = (
-    st.sidebar.slider(
-        "Left search region (%)",
-        5,
-        50,
-        25,
-        1,
-    )
-)
-
-
-minimum_area = (
+maximum_distance_pixels = (
     st.sidebar.number_input(
-        "Minimum tissue area (pixels)",
-        min_value=1,
-        value=500,
-        step=100,
+        "Maximum plausible thickness (pixels)",
+        min_value=1.0,
+        value=float(
+            max(
+                crop_width,
+                crop_height,
+            )
+        ),
+        step=10.0,
+        help=(
+            "Intersections farther than this value are rejected."
+        ),
     )
 )
 
+maximum_normal_angle_deviation = (
+    st.sidebar.slider(
+        "Maximum change between neighboring normals (degrees)",
+        min_value=1.0,
+        max_value=90.0,
+        value=60.0,
+        step=1.0,
+        help=(
+            "This rejects unstable normals caused by sharp "
+            "drawing irregularities."
+        ),
+    )
+)
 
-fill_holes = st.sidebar.checkbox(
-    "Fill internal tissue gaps",
-    value=True,
+display_every = st.sidebar.slider(
+    "Display every nth normal",
+    min_value=1,
+    max_value=20,
+    value=2,
+    step=1,
 )
 
 
 # ============================================================
-# THICKNESS SETTINGS
+# SIDEBAR: FILTERING
 # ============================================================
 
 st.sidebar.header(
-    "5. Thickness measurement"
+    "6. Optional filtering"
 )
 
-
-row_step = st.sidebar.slider(
-    "Measure every nth row",
-    1,
-    30,
-    5,
-    1,
+remove_outliers = st.sidebar.checkbox(
+    "Remove extreme percentile values",
+    value=False,
 )
-
-
-top_exclusion = (
-    st.sidebar.slider(
-        "Exclude top (%)",
-        0,
-        40,
-        5,
-        1,
-    )
-)
-
-
-bottom_exclusion = (
-    st.sidebar.slider(
-        "Exclude bottom (%)",
-        0,
-        40,
-        5,
-        1,
-    )
-)
-
-
-display_every = (
-    st.sidebar.slider(
-        "Display every nth line",
-        1,
-        20,
-        3,
-        1,
-    )
-)
-
-
-# ============================================================
-# OUTLIER SETTINGS
-# ============================================================
-
-st.sidebar.header(
-    "6. Result filtering"
-)
-
-
-remove_outliers = (
-    st.sidebar.checkbox(
-        "Remove extreme measurements",
-        value=True,
-    )
-)
-
 
 if remove_outliers:
-
-    lower_percentile = (
-        st.sidebar.slider(
-            "Lower percentile",
-            0.0,
-            20.0,
-            2.5,
-            0.5,
-        )
+    lower_percentile = st.sidebar.slider(
+        "Lower percentile",
+        min_value=0.0,
+        max_value=20.0,
+        value=2.5,
+        step=0.5,
     )
 
-    upper_percentile = (
-        st.sidebar.slider(
-            "Upper percentile",
-            80.0,
-            100.0,
-            97.5,
-            0.5,
-        )
+    upper_percentile = st.sidebar.slider(
+        "Upper percentile",
+        min_value=80.0,
+        max_value=100.0,
+        value=97.5,
+        step=0.5,
     )
 
 else:
-
     lower_percentile = 0.0
     upper_percentile = 100.0
 
 
 # ============================================================
-# PROCESS IMAGE
+# DRAW BOUNDARIES
 # ============================================================
 
-processed = preprocess_image(
-    crop_gray,
-    blur_size,
-    clahe_strength,
-    clahe_grid_size,
+st.header(
+    "Draw the two tissue boundaries"
 )
 
-
-binary_mask = apply_threshold(
-    processed,
-    threshold_value,
+st.markdown(
+    """
+    1. Draw **one continuous yellow line** along the outer tissue edge.
+    2. Draw **one continuous magenta line** along the corresponding
+       inner tissue edge.
+    3. Draw both boundaries in approximately the same direction,
+       for example from top to bottom.
+    4. Do not follow the white horizontal or vertical frame lines.
+    5. Use the canvas undo control if a line is incorrect.
+    """
 )
 
-
-cleaned_mask = clean_binary_mask(
-    binary_mask,
-    close_kernel,
-    close_iterations,
-    open_kernel,
-    open_iterations,
+drawing_column_1, drawing_column_2 = st.columns(
+    2
 )
 
-
-tissue_mask, component = (
-    keep_tissue_component(
-        cleaned_mask,
-        left_region_percent / 100,
-        minimum_area,
+with drawing_column_1:
+    st.subheader(
+        "Outer boundary"
     )
-)
 
+    st.caption(
+        "Draw the outer edge in yellow."
+    )
 
-if fill_holes:
+    outer_canvas = st_canvas(
+        fill_color="rgba(0, 0, 0, 0)",
+        stroke_width=drawing_width,
+        stroke_color=OUTER_COLOR,
+        background_image=canvas_background,
+        update_streamlit=True,
+        height=display_height,
+        width=display_width,
+        drawing_mode="freedraw",
+        display_toolbar=True,
+        key="outer_boundary_canvas",
+    )
 
-    tissue_mask = fill_internal_holes(
-        tissue_mask
+with drawing_column_2:
+    st.subheader(
+        "Inner boundary"
+    )
+
+    st.caption(
+        "Draw the inner edge in magenta."
+    )
+
+    inner_canvas = st_canvas(
+        fill_color="rgba(0, 0, 0, 0)",
+        stroke_width=drawing_width,
+        stroke_color=INNER_COLOR,
+        background_image=canvas_background,
+        update_streamlit=True,
+        height=display_height,
+        width=display_width,
+        drawing_mode="freedraw",
+        display_toolbar=True,
+        key="inner_boundary_canvas",
     )
 
 
 # ============================================================
-# MEASURE
+# EXTRACT DRAWINGS
 # ============================================================
 
-raw_measurements = (
-    measure_thickness(
-        tissue_mask,
-        microns_per_pixel,
-        row_step,
-        top_exclusion / 100,
-        bottom_exclusion / 100,
-    )
+outer_points = extract_boundary_from_canvas(
+    outer_canvas.json_data,
+    display_to_original_scale_x,
+    display_to_original_scale_y,
 )
 
+inner_points = extract_boundary_from_canvas(
+    inner_canvas.json_data,
+    display_to_original_scale_x,
+    display_to_original_scale_y,
+)
+
+
+# ============================================================
+# VALIDATION
+# ============================================================
+
+if len(outer_points) < 4:
+    st.warning(
+        "Draw the yellow outer boundary to calculate thickness."
+    )
+
+if len(inner_points) < 4:
+    st.warning(
+        "Draw the magenta inner boundary to calculate thickness."
+    )
+
+if (
+    len(outer_points) < 4
+    or len(inner_points) < 4
+):
+    st.stop()
+
+
+# ============================================================
+# SMOOTH CURVES
+# ============================================================
+
+try:
+    outer_curve, outer_derivatives = (
+        smooth_boundary(
+            outer_points,
+            smoothing_strength,
+        )
+    )
+
+    inner_curve, inner_derivatives = (
+        smooth_boundary(
+            inner_points,
+            smoothing_strength,
+        )
+    )
+
+except Exception as error:
+    st.error(
+        f"Boundary fitting failed: {error}"
+    )
+
+    st.info(
+        """
+        Clear the affected canvas and redraw each boundary as one
+        smooth, continuous line.
+        """
+    )
+
+    st.stop()
+
+
+# ============================================================
+# SELECT REFERENCE AND TARGET
+# ============================================================
+
+if reference_boundary == "Outer boundary":
+    reference_curve = outer_curve
+    reference_derivatives = (
+        outer_derivatives
+    )
+    target_curve = inner_curve
+
+else:
+    reference_curve = inner_curve
+    reference_derivatives = (
+        inner_derivatives
+    )
+    target_curve = outer_curve
+
+
+# ============================================================
+# CALCULATE THICKNESS
+# ============================================================
+
+raw_measurements = calculate_normal_thickness(
+    reference_curve=reference_curve,
+    reference_derivatives=reference_derivatives,
+    target_curve=target_curve,
+    micrometres_per_pixel=micrometres_per_pixel,
+    measurement_spacing_pixels=measurement_spacing_pixels,
+    start_exclusion_fraction=(
+        start_exclusion_percent / 100.0
+    ),
+    end_exclusion_fraction=(
+        end_exclusion_percent / 100.0
+    ),
+    maximum_distance_pixels=maximum_distance_pixels,
+    maximum_normal_angle_deviation=(
+        maximum_normal_angle_deviation
+    ),
+)
 
 if (
     remove_outliers
-    and
-    not raw_measurements.empty
+    and not raw_measurements.empty
 ):
-
     measurements, lower_limit, upper_limit = (
-        filter_outliers(
+        filter_measurements_by_percentile(
             raw_measurements,
             lower_percentile,
             upper_percentile,
@@ -1087,7 +1816,6 @@ if (
     )
 
 else:
-
     measurements = (
         raw_measurements.copy()
     )
@@ -1097,25 +1825,26 @@ else:
 
 
 # ============================================================
-# CREATE OVERLAY
+# CREATE OUTPUT IMAGE
 # ============================================================
 
-overlay = create_overlay(
-    crop_rgb,
-    tissue_mask,
-    measurements,
-    display_every,
+annotated_image = create_annotated_image(
+    cropped_image=cropped_image,
+    outer_curve=outer_curve,
+    inner_curve=inner_curve,
+    measurements=measurements,
+    display_every=display_every,
 )
 
 
 # ============================================================
-# TABS
+# RESULTS TABS
 # ============================================================
 
-tab1, tab2, tab3, tab4 = st.tabs(
+results_tab, validation_tab, data_tab, method_tab = st.tabs(
     [
         "Results",
-        "Segmentation",
+        "Boundary validation",
         "Measurements",
         "Method",
     ]
@@ -1123,539 +1852,523 @@ tab1, tab2, tab3, tab4 = st.tabs(
 
 
 # ============================================================
-# RESULTS
+# RESULTS TAB
 # ============================================================
 
-with tab1:
-
+with results_tab:
     st.header(
-        "Thickness result"
+        "Normal thickness result"
     )
 
     if measurements.empty:
-
         st.error(
             """
-            No valid tissue measurements
-            were detected.
+            No valid intersections were found between the normal
+            lines and the opposite boundary.
+            """
+        )
 
-            Try decreasing the brightness
-            threshold or increasing the
-            tissue connection setting.
+        st.markdown(
+            """
+            Try the following:
+
+            - redraw both boundaries over the same tissue length;
+            - increase the maximum plausible thickness;
+            - increase boundary smoothing slightly;
+            - reduce start/end exclusions;
+            - make sure the two boundaries do not cross.
             """
         )
 
     else:
+        mean_thickness = measurements[
+            "thickness_um"
+        ].mean()
 
-        mean_thickness = (
-            measurements[
-                "thickness_um"
-            ].mean()
-        )
+        standard_deviation = measurements[
+            "thickness_um"
+        ].std(ddof=1)
 
-        sd_thickness = (
-            measurements[
-                "thickness_um"
-            ].std(ddof=1)
-        )
+        median_thickness = measurements[
+            "thickness_um"
+        ].median()
 
-        median_thickness = (
-            measurements[
-                "thickness_um"
-            ].median()
-        )
+        minimum_thickness = measurements[
+            "thickness_um"
+        ].min()
 
-        minimum_thickness = (
-            measurements[
-                "thickness_um"
-            ].min()
-        )
+        maximum_thickness = measurements[
+            "thickness_um"
+        ].max()
 
-        maximum_thickness = (
-            measurements[
-                "thickness_um"
-            ].max()
-        )
-
-        n_measurements = len(
+        number_of_measurements = len(
             measurements
         )
 
-
-        col1, col2, col3, col4 = (
-            st.columns(4)
+        coefficient_of_variation = (
+            standard_deviation
+            / mean_thickness
+            * 100.0
+            if mean_thickness != 0
+            else np.nan
         )
 
+        average_normal_angle = (
+            measurements[
+                "normal_tangent_angle_deg"
+            ].mean()
+        )
 
-        col1.metric(
+        metric_columns = st.columns(
+            5
+        )
+
+        metric_columns[0].metric(
             "Mean thickness",
             f"{mean_thickness:.1f} µm",
         )
 
-
-        col2.metric(
+        metric_columns[1].metric(
             "SD",
-            f"{sd_thickness:.1f} µm",
+            f"{standard_deviation:.1f} µm",
         )
 
-
-        col3.metric(
+        metric_columns[2].metric(
             "Median",
             f"{median_thickness:.1f} µm",
         )
 
-
-        col4.metric(
-            "Measurements",
-            str(n_measurements),
+        metric_columns[3].metric(
+            "Valid normals",
+            str(number_of_measurements),
         )
 
+        metric_columns[4].metric(
+            "Mean angle",
+            f"{average_normal_angle:.1f}°",
+        )
 
         st.success(
             f"""
-            Average thickness =
-            **{mean_thickness:.1f} ±
-            {sd_thickness:.1f} µm**
-            (mean ± SD)
+            **Average scleral thickness:
+            {mean_thickness:.1f} ±
+            {standard_deviation:.1f} µm
+            (mean ± SD, n = {number_of_measurements}).**
             """
         )
 
-
-        left, right = st.columns(
-            [1.3, 1]
+        st.caption(
+            f"""
+            Thickness was measured along local normals to the
+            **{reference_boundary.lower()}**. The calculated
+            normal-to-tangent angle should be approximately 90°.
+            """
         )
 
+        result_column_1, result_column_2 = (
+            st.columns(
+                [
+                    1.35,
+                    1.0,
+                ]
+            )
+        )
 
-        with left:
-
+        with result_column_1:
             st.image(
-                overlay,
+                annotated_image,
                 caption=(
-                    "Detected tissue and "
-                    "thickness measurements"
+                    "Yellow = outer boundary; "
+                    "magenta = inner boundary; "
+                    "blue = normal thickness measurements"
                 ),
                 use_container_width=True,
             )
 
-
-        with right:
-
-            figure = (
-                create_profile_plot(
+        with result_column_2:
+            profile_figure = (
+                create_thickness_profile_plot(
                     measurements
                 )
             )
 
             st.pyplot(
-                figure
+                profile_figure
             )
 
             plt.close(
-                figure
+                profile_figure
             )
 
+        distribution_figure = (
+            create_distribution_plot(
+                measurements
+            )
+        )
 
-        summary = pd.DataFrame(
+        st.pyplot(
+            distribution_figure
+        )
+
+        plt.close(
+            distribution_figure
+        )
+
+        summary_table = pd.DataFrame(
             {
                 "Parameter": [
+                    "Reference boundary",
                     "Mean thickness",
                     "Standard deviation",
                     "Median thickness",
                     "Minimum thickness",
                     "Maximum thickness",
-                    "Number of measurements",
+                    "Coefficient of variation",
+                    "Valid measurements",
+                    "Mean normal-to-tangent angle",
                     "Calibration",
+                    "Measurement spacing",
                 ],
                 "Value": [
-                    f"{mean_thickness:.2f} µm",
-                    f"{sd_thickness:.2f} µm",
-                    f"{median_thickness:.2f} µm",
-                    f"{minimum_thickness:.2f} µm",
-                    f"{maximum_thickness:.2f} µm",
-                    str(n_measurements),
+                    reference_boundary,
+                    f"{mean_thickness:.3f} µm",
                     (
-                        f"{microns_per_pixel:.6f} "
+                        f"{standard_deviation:.3f} "
+                        "µm"
+                    ),
+                    f"{median_thickness:.3f} µm",
+                    f"{minimum_thickness:.3f} µm",
+                    f"{maximum_thickness:.3f} µm",
+                    (
+                        f"{coefficient_of_variation:.2f} "
+                        "%"
+                    ),
+                    str(number_of_measurements),
+                    (
+                        f"{average_normal_angle:.3f}°"
+                    ),
+                    (
+                        f"{micrometres_per_pixel:.6f} "
                         "µm/pixel"
+                    ),
+                    (
+                        f"{measurement_spacing_pixels:.1f} "
+                        "pixels"
                     ),
                 ],
             }
         )
 
-
         st.dataframe(
-            summary,
+            summary_table,
             use_container_width=True,
             hide_index=True,
         )
 
 
 # ============================================================
-# SEGMENTATION
+# VALIDATION TAB
 # ============================================================
 
-with tab2:
-
+with validation_tab:
     st.header(
-        "Check tissue detection"
+        "Check the fitted boundaries"
     )
-
-    st.write(
-        """
-        **This is the most important part
-        to check.**
-
-        The detected region should contain
-        the continuous white + darker-grey
-        scleral structure.
-
-        The separated structures farther
-        to the right should remain excluded.
-        """
-    )
-
-
-    col1, col2 = st.columns(2)
-
-
-    with col1:
-
-        st.image(
-            crop_rgb,
-            caption="Original crop",
-            use_container_width=True,
-        )
-
-
-    with col2:
-
-        st.image(
-            processed,
-            caption=(
-                "Contrast-enhanced image"
-            ),
-            use_container_width=True,
-            clamp=True,
-        )
-
-
-    col3, col4 = st.columns(2)
-
-
-    with col3:
-
-        st.image(
-            binary_mask,
-            caption=(
-                "Initial threshold mask"
-            ),
-            use_container_width=True,
-            clamp=True,
-        )
-
-
-    with col4:
-
-        st.image(
-            tissue_mask,
-            caption=(
-                "Final selected tissue"
-            ),
-            use_container_width=True,
-            clamp=True,
-        )
-
-
-    st.subheader(
-        "Final measurement overlay"
-    )
-
 
     st.image(
-        overlay,
+        annotated_image,
+        caption=(
+            "Verify that both fitted curves follow the intended "
+            "tissue edges and that the blue lines cross the tissue "
+            "in a sensible direction."
+        ),
         use_container_width=True,
     )
 
-
-    st.caption(
+    st.markdown(
         """
-        Green = selected tissue
+        Accept the result only when:
 
-        Yellow = outer measurement point
-
-        Magenta = inner measurement point
-
-        Orange/blue line = local thickness
+        - the yellow curve follows the outer tissue edge;
+        - the magenta curve follows the inner tissue edge;
+        - the blue lines connect the corresponding tissue surfaces;
+        - the blue lines do not jump to unrelated structures;
+        - the blue lines are locally perpendicular to the selected
+          reference boundary;
+        - the boundaries do not follow the white frame lines.
         """
     )
 
+    validation_columns = st.columns(
+        3
+    )
 
-    if component is not None:
+    validation_columns[0].metric(
+        "Outer drawn points",
+        str(len(outer_points)),
+    )
 
-        st.write(
-            "**Selected tissue component:**"
-        )
+    validation_columns[1].metric(
+        "Inner drawn points",
+        str(len(inner_points)),
+    )
 
-        component_table = (
-            pd.DataFrame(
-                {
-                    "Parameter": [
-                        "Area",
-                        "Width",
-                        "Height",
-                        "Centroid X",
-                        "Centroid Y",
-                    ],
-                    "Value": [
-                        (
-                            f"{component['area']} "
-                            "pixels"
-                        ),
-                        (
-                            f"{component['width']} "
-                            "pixels"
-                        ),
-                        (
-                            f"{component['height']} "
-                            "pixels"
-                        ),
-                        (
-                            f"{component['centroid_x']:.1f}"
-                        ),
-                        (
-                            f"{component['centroid_y']:.1f}"
-                        ),
-                    ],
-                }
-            )
-        )
+    validation_columns[2].metric(
+        "Valid intersections",
+        str(len(measurements)),
+    )
 
-
-        st.dataframe(
-            component_table,
-            use_container_width=True,
-            hide_index=True,
+    if (
+        len(raw_measurements) > 0
+        and len(measurements)
+        < len(raw_measurements)
+    ):
+        st.info(
+            f"""
+            {len(raw_measurements) - len(measurements)}
+            measurements were removed by percentile filtering.
+            """
         )
 
 
 # ============================================================
-# MEASUREMENTS
+# DATA TAB
 # ============================================================
 
-with tab3:
-
+with data_tab:
     st.header(
-        "Individual measurements"
+        "Individual normal measurements"
     )
-
 
     if measurements.empty:
-
         st.info(
-            "No measurements available."
+            "No measurements are available."
         )
 
     else:
-
-        measurement_display = (
+        display_measurements = (
             measurements.copy()
         )
 
+        numeric_columns = [
+            "arc_position_px",
+            "reference_x_px",
+            "reference_y_px",
+            "target_x_px",
+            "target_y_px",
+            "normal_x",
+            "normal_y",
+            "normal_tangent_angle_deg",
+            "thickness_px",
+            "thickness_um",
+        ]
 
-        measurement_display[
-            "thickness_um"
-        ] = (
-            measurement_display[
-                "thickness_um"
-            ].round(3)
-        )
-
+        display_measurements[
+            numeric_columns
+        ] = display_measurements[
+            numeric_columns
+        ].round(4)
 
         st.dataframe(
-            measurement_display,
+            display_measurements,
             use_container_width=True,
             hide_index=True,
         )
 
-
-        csv_data = (
-            measurement_display
+        measurement_csv = (
+            display_measurements
             .to_csv(index=False)
             .encode("utf-8")
         )
 
-
         st.download_button(
-            "Download measurements CSV",
-            csv_data,
-            "sclera_thickness_measurements.csv",
-            "text/csv",
+            label="Download measurements CSV",
+            data=measurement_csv,
+            file_name=(
+                "sclera_normal_thickness_measurements.csv"
+            ),
+            mime="text/csv",
         )
 
+        summary_csv = (
+            summary_table
+            .to_csv(index=False)
+            .encode("utf-8")
+        )
 
-        overlay_png = (
-            image_to_bytes(
-                overlay
+        st.download_button(
+            label="Download summary CSV",
+            data=summary_csv,
+            file_name=(
+                "sclera_normal_thickness_summary.csv"
+            ),
+            mime="text/csv",
+        )
+
+        annotated_png = (
+            pil_image_to_png_bytes(
+                annotated_image
             )
         )
 
-
         st.download_button(
-            "Download annotated image",
-            overlay_png,
-            "sclera_thickness_overlay.png",
-            "image/png",
+            label="Download annotated image",
+            data=annotated_png,
+            file_name=(
+                "sclera_normal_thickness_overlay.png"
+            ),
+            mime="image/png",
         )
 
+        outer_boundary_table = pd.DataFrame(
+            {
+                "outer_x_px": (
+                    outer_curve[:, 0]
+                ),
+                "outer_y_px": (
+                    outer_curve[:, 1]
+                ),
+            }
+        )
 
-        summary_csv = (
-            summary
+        inner_boundary_table = pd.DataFrame(
+            {
+                "inner_x_px": (
+                    inner_curve[:, 0]
+                ),
+                "inner_y_px": (
+                    inner_curve[:, 1]
+                ),
+            }
+        )
+
+        boundary_table = pd.concat(
+            [
+                outer_boundary_table,
+                inner_boundary_table,
+            ],
+            axis=1,
+        )
+
+        boundary_csv = (
+            boundary_table
             .to_csv(index=False)
             .encode("utf-8")
         )
 
-
         st.download_button(
-            "Download summary CSV",
-            summary_csv,
-            "sclera_thickness_summary.csv",
-            "text/csv",
+            label="Download fitted boundaries CSV",
+            data=boundary_csv,
+            file_name=(
+                "sclera_fitted_boundaries.csv"
+            ),
+            mime="text/csv",
         )
 
-
         if remove_outliers:
-
-            st.write(
+            st.caption(
                 f"""
-                Thickness values retained
-                between approximately
-                **{lower_limit:.1f} and
-                {upper_limit:.1f} µm**.
+                Percentile filtering retained thicknesses from
+                {lower_limit:.2f} to {upper_limit:.2f} µm.
                 """
             )
 
 
 # ============================================================
-# METHOD
+# METHOD TAB
 # ============================================================
 
-with tab4:
-
+with method_tab:
     st.header(
-        "Measurement method"
-    )
-
-
-    st.subheader(
-        "What is considered tissue?"
+        "Measurement definition"
     )
 
     st.write(
         """
-        For this first version, the scleral
-        region is defined as the
-        **continuous white and darker-grey
-        structure**.
-
-        Structures that are spatially
-        separated farther from this region
-        are excluded.
+        The application measures the distance between two manually
+        defined tissue boundaries. The measurement direction is set by
+        the local normal of the selected reference boundary.
         """
     )
 
+    st.latex(
+        r"""
+        \mathbf{n}(s)=
+        \frac{(-y'(s),x'(s))}
+        {\sqrt{x'(s)^2+y'(s)^2}}
+        """
+    )
+
+    st.write(
+        """
+        The local tangent and local normal are perpendicular:
+        """
+    )
+
+    st.latex(
+        r"""
+        \mathbf{t}(s)\cdot\mathbf{n}(s)=0
+        """
+    )
+
+    st.write(
+        """
+        The thickness is the distance from a point on the reference
+        boundary to the closest intersection of its normal line with
+        the opposite boundary:
+        """
+    )
+
+    st.latex(
+        r"""
+        T(s)=
+        \left\|
+        \mathbf{q}(s)-\mathbf{r}(s)
+        \right\|
+        """
+    )
 
     st.subheader(
-        "Processing"
+        "Important interpretation"
     )
 
     st.markdown(
         """
-        1. Crop the region containing the
-           scleral profile.
-
-        2. Convert the image to grayscale.
-
-        3. Apply Gaussian noise reduction.
-
-        4. Enhance local contrast using
-           CLAHE.
-
-        5. Apply a brightness threshold.
-
-        6. Join neighboring bright and
-           darker-grey regions using
-           morphological closing.
-
-        7. Remove small isolated objects.
-
-        8. Retain the largest continuous
-           tissue region intersecting the
-           left side of the image.
-
-        9. Measure the local horizontal
-           width of that tissue.
-
-        10. Convert pixel measurements to
-            micrometres using the image
-            calibration.
+        - Selecting **Outer boundary** means every blue measurement is
+          90° to the local tangent of the outer boundary.
+        - Selecting **Inner boundary** means every blue measurement is
+          90° to the local tangent of the inner boundary.
+        - A measurement line will not generally be exactly 90° to both
+          boundaries unless the boundaries are locally parallel.
+        - The result depends on which anatomical limits are traced.
+        - Use the same tracing definition for every sclera sample.
         """
     )
 
-
     st.subheader(
-        "How to adjust the segmentation"
+        "Recommended workflow"
     )
 
     st.markdown(
         """
-        **If part of the darker sclera is
-        missing:**
-
-        Decrease the **Brightness
-        threshold**.
-
-        **If the white and dark-grey
-        portions are detected but are not
-        connected:**
-
-        Increase **Connect tissue regions**
-        gradually.
-
-        **If separated structures on the
-        right become included:**
-
-        Reduce **Connect tissue regions**
-        again or slightly increase the
-        brightness threshold.
-
-        The correct settings are the ones
-        where the final tissue mask follows
-        the structure that you actually
-        intend to measure.
+        1. Use the original TIFF whenever possible.
+        2. Crop to one profile view.
+        3. Enter the verified microscope calibration.
+        4. Draw both boundaries over the same tissue length.
+        5. Begin with the outer boundary as the normal reference.
+        6. Use approximately 5–10 pixels between normal measurements.
+        7. Exclude about 5% from each end to reduce end effects.
+        8. Adjust smoothing only enough to remove hand-drawing noise.
+        9. Visually inspect every blue normal before accepting the mean.
+        10. Apply identical settings and boundary definitions across
+            samples intended for comparison.
         """
-    )
-
-
-    st.subheader(
-        "Current limitation"
     )
 
     st.warning(
         """
-        Thickness is currently measured
-        horizontally.
-
-        This works best for approximately
-        vertical scleral profiles like the
-        example image.
-
-        If the tissue curves strongly,
-        horizontal width is not the same as
-        true perpendicular thickness.
-
-        A later version can identify the
-        two tissue boundaries separately
-        and calculate thickness locally
-        perpendicular to the scleral
-        surface.
+        Do not use the default 95-pixel scale-bar value as a verified
+        calibration. Measure the scale bar in the original exported
+        image or enter the microscope's known µm/pixel calibration.
         """
     )
