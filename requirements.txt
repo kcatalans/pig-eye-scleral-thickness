@@ -1,6 +1,7 @@
 streamlit
+streamlit-drawable-canvas
 numpy
 pandas
 Pillow
-opencv-python-headless
 matplotlib
+scipy
