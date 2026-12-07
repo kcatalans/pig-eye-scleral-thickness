@@ -24,7 +24,7 @@ st.set_page_config(
 # CONSTANTS
 # ============================================================
 
-BOUNDARY_COLORS_RGB = [
+BOUNDARY_COLORS = [
     (255, 215, 0),      # Gold
     (0, 255, 255),      # Cyan
     (255, 0, 255),      # Magenta
@@ -35,27 +35,34 @@ BOUNDARY_COLORS_RGB = [
     (180, 80, 255),     # Purple
 ]
 
-MAX_DISPLAY_WIDTH = 1200
-
 
 # ============================================================
-# IMAGE LOADING AND DISPLAY
+# IMAGE FUNCTIONS
 # ============================================================
 
 def load_image(uploaded_file):
     """
-    Load TIFF, PNG or JPEG image and return RGB and grayscale arrays.
+    Load an image and return RGB and grayscale NumPy arrays.
     """
     pil_image = Image.open(uploaded_file).convert("RGB")
-    rgb_image = np.array(pil_image)
-    gray_image = cv2.cvtColor(rgb_image, cv2.COLOR_RGB2GRAY)
+    rgb_image = np.asarray(pil_image)
+    gray_image = cv2.cvtColor(
+        rgb_image,
+        cv2.COLOR_RGB2GRAY,
+    )
 
     return rgb_image, gray_image
 
 
-def crop_array(image, x_start, x_end, y_start, y_end):
+def crop_image(
+    image,
+    x_start,
+    x_end,
+    y_start,
+    y_end,
+):
     """
-    Crop NumPy image using pixel coordinates.
+    Crop a NumPy image using pixel coordinates.
     """
     return image[
         int(y_start):int(y_end),
@@ -63,160 +70,218 @@ def crop_array(image, x_start, x_end, y_start, y_end):
     ]
 
 
-def array_to_png_bytes(rgb_image):
+def image_to_png_bytes(rgb_image):
     """
-    Convert RGB NumPy image into downloadable PNG bytes.
+    Convert an RGB NumPy array into PNG bytes.
     """
-    output = io.BytesIO()
-    Image.fromarray(rgb_image).save(output, format="PNG")
-    return output.getvalue()
+    buffer = io.BytesIO()
+
+    Image.fromarray(
+        rgb_image.astype(np.uint8)
+    ).save(
+        buffer,
+        format="PNG",
+    )
+
+    return buffer.getvalue()
 
 
 # ============================================================
-# PREPROCESSING
+# FRAME-LINE REMOVAL
 # ============================================================
 
-def remove_frame_lines(
+def group_consecutive_indices(indices):
+    """
+    Group consecutive integer indices.
+    """
+    if len(indices) == 0:
+        return []
+
+    groups = []
+    current_group = [int(indices[0])]
+
+    for index in indices[1:]:
+        index = int(index)
+
+        if index == current_group[-1] + 1:
+            current_group.append(index)
+        else:
+            groups.append(current_group)
+            current_group = [index]
+
+    groups.append(current_group)
+
+    return groups
+
+
+def remove_bright_frame_lines(
     gray_image,
     remove_horizontal,
     remove_vertical,
-    line_brightness_threshold,
-    minimum_line_fraction,
-    replacement_radius,
+    brightness_threshold,
+    minimum_bright_fraction,
+    replacement_margin,
 ):
     """
-    Detect and replace very bright horizontal or vertical frame lines.
+    Find unusually bright horizontal and vertical lines and replace
+    them using neighboring intensities.
 
-    A candidate frame line must contain a large fraction of pixels above
-    the selected brightness threshold.
+    This is intended to suppress image crosshairs and frame lines.
     """
-    cleaned = gray_image.copy().astype(np.float32)
+    cleaned = gray_image.astype(np.float32).copy()
 
     height, width = cleaned.shape
 
-    horizontal_lines = []
-    vertical_lines = []
+    horizontal_groups = []
+    vertical_groups = []
 
     if remove_horizontal:
-        bright_fraction_by_row = np.mean(
-            cleaned >= line_brightness_threshold,
+        bright_fraction_rows = np.mean(
+            cleaned >= brightness_threshold,
             axis=1,
         )
 
-        horizontal_lines = np.where(
-            bright_fraction_by_row >= minimum_line_fraction
-        )[0].tolist()
+        horizontal_indices = np.where(
+            bright_fraction_rows >= minimum_bright_fraction
+        )[0]
 
-        for row in horizontal_lines:
+        horizontal_groups = group_consecutive_indices(
+            horizontal_indices
+        )
+
+        for group in horizontal_groups:
+            group_start = min(group)
+            group_end = max(group)
+
             upper_start = max(
                 0,
-                row - replacement_radius - 2,
+                group_start - replacement_margin - 3,
             )
+
             upper_end = max(
                 0,
-                row - replacement_radius,
+                group_start - replacement_margin,
             )
 
             lower_start = min(
                 height,
-                row + replacement_radius + 1,
+                group_end + replacement_margin + 1,
             )
+
             lower_end = min(
                 height,
-                row + replacement_radius + 3,
+                group_end + replacement_margin + 4,
             )
 
-            neighboring_rows = []
+            neighboring_data = []
 
             if upper_end > upper_start:
-                neighboring_rows.append(
-                    cleaned[upper_start:upper_end]
+                neighboring_data.append(
+                    cleaned[upper_start:upper_end, :]
                 )
 
             if lower_end > lower_start:
-                neighboring_rows.append(
-                    cleaned[lower_start:lower_end]
+                neighboring_data.append(
+                    cleaned[lower_start:lower_end, :]
                 )
 
-            if neighboring_rows:
+            if neighboring_data:
                 replacement = np.median(
-                    np.concatenate(neighboring_rows, axis=0),
+                    np.concatenate(
+                        neighboring_data,
+                        axis=0,
+                    ),
                     axis=0,
                 )
 
-                row_start = max(
+                replace_start = max(
                     0,
-                    row - replacement_radius,
-                )
-                row_end = min(
-                    height,
-                    row + replacement_radius + 1,
+                    group_start - replacement_margin,
                 )
 
-                cleaned[row_start:row_end] = replacement
+                replace_end = min(
+                    height,
+                    group_end + replacement_margin + 1,
+                )
+
+                cleaned[
+                    replace_start:replace_end,
+                    :
+                ] = replacement[None, :]
 
     if remove_vertical:
-        bright_fraction_by_column = np.mean(
-            cleaned >= line_brightness_threshold,
+        bright_fraction_columns = np.mean(
+            cleaned >= brightness_threshold,
             axis=0,
         )
 
-        vertical_lines = np.where(
-            bright_fraction_by_column >= minimum_line_fraction
-        )[0].tolist()
+        vertical_indices = np.where(
+            bright_fraction_columns >= minimum_bright_fraction
+        )[0]
 
-        for column in vertical_lines:
+        vertical_groups = group_consecutive_indices(
+            vertical_indices
+        )
+
+        for group in vertical_groups:
+            group_start = min(group)
+            group_end = max(group)
+
             left_start = max(
                 0,
-                column - replacement_radius - 2,
+                group_start - replacement_margin - 3,
             )
+
             left_end = max(
                 0,
-                column - replacement_radius,
+                group_start - replacement_margin,
             )
 
             right_start = min(
                 width,
-                column + replacement_radius + 1,
+                group_end + replacement_margin + 1,
             )
+
             right_end = min(
                 width,
-                column + replacement_radius + 3,
+                group_end + replacement_margin + 4,
             )
 
-            neighboring_columns = []
+            neighboring_data = []
 
             if left_end > left_start:
-                neighboring_columns.append(
+                neighboring_data.append(
                     cleaned[:, left_start:left_end]
                 )
 
             if right_end > right_start:
-                neighboring_columns.append(
+                neighboring_data.append(
                     cleaned[:, right_start:right_end]
                 )
 
-            if neighboring_columns:
+            if neighboring_data:
                 replacement = np.median(
                     np.concatenate(
-                        neighboring_columns,
+                        neighboring_data,
                         axis=1,
                     ),
                     axis=1,
                 )
 
-                column_start = max(
+                replace_start = max(
                     0,
-                    column - replacement_radius,
-                )
-                column_end = min(
-                    width,
-                    column + replacement_radius + 1,
+                    group_start - replacement_margin,
                 )
 
-                cleaned[:, column_start:column_end] = (
-                    replacement[:, None]
+                replace_end = min(
+                    width,
+                    group_end + replacement_margin + 1,
                 )
+
+                cleaned[
+                    :,
+                    replace_start:replace_end
+                ] = replacement[:, None]
 
     cleaned = np.clip(
         cleaned,
@@ -226,10 +291,14 @@ def remove_frame_lines(
 
     return (
         cleaned,
-        horizontal_lines,
-        vertical_lines,
+        horizontal_groups,
+        vertical_groups,
     )
 
+
+# ============================================================
+# IMAGE PREPROCESSING
+# ============================================================
 
 def preprocess_image(
     gray_image,
@@ -238,8 +307,12 @@ def preprocess_image(
     clahe_grid_size,
 ):
     """
-    Apply denoising and local contrast enhancement.
+    Reduce noise and enhance local contrast.
     """
+    gaussian_kernel_size = int(
+        gaussian_kernel_size
+    )
+
     if gaussian_kernel_size % 2 == 0:
         gaussian_kernel_size += 1
 
@@ -256,99 +329,319 @@ def preprocess_image(
         blurred = gray_image.copy()
 
     clahe = cv2.createCLAHE(
-        clipLimit=clahe_clip_limit,
+        clipLimit=float(
+            clahe_clip_limit
+        ),
         tileGridSize=(
-            clahe_grid_size,
-            clahe_grid_size,
+            int(clahe_grid_size),
+            int(clahe_grid_size),
         ),
     )
 
-    enhanced = clahe.apply(blurred)
+    enhanced = clahe.apply(
+        blurred
+    )
 
     return enhanced
 
 
-def calculate_boundary_score(
+def create_boundary_score(
     processed_image,
     sobel_kernel_size,
-    vertical_smoothing_size,
-    use_signed_gradient,
-    gradient_direction,
+    vertical_averaging,
+    transition_mode,
 ):
     """
-    Calculate a score image for approximately vertical boundaries.
+    Create an edge score for approximately vertical boundaries.
 
-    Horizontal Sobel derivative detects changes from left to right.
-
-    Strong score values indicate likely vertical tissue transitions.
+    A horizontal Sobel derivative detects changes in intensity from
+    left to right.
     """
-    if sobel_kernel_size not in [1, 3, 5, 7]:
-        sobel_kernel_size = 3
-
     gradient_x = cv2.Sobel(
         processed_image,
         cv2.CV_32F,
         1,
         0,
-        ksize=sobel_kernel_size,
+        ksize=int(sobel_kernel_size),
     )
 
-    if use_signed_gradient:
-        if gradient_direction == "Dark to bright":
-            score = np.maximum(
-                gradient_x,
-                0,
-            )
-        else:
-            score = np.maximum(
-                -gradient_x,
-                0,
-            )
-    else:
+    if transition_mode == "Both directions":
         score = np.abs(
             gradient_x
         )
 
-    if vertical_smoothing_size > 1:
+    elif transition_mode == "Dark to bright":
+        score = np.maximum(
+            gradient_x,
+            0,
+        )
+
+    else:
+        score = np.maximum(
+            -gradient_x,
+            0,
+        )
+
+    if vertical_averaging > 1:
         score = cv2.blur(
             score,
             (
                 1,
-                vertical_smoothing_size,
+                int(vertical_averaging),
             ),
         )
 
-    score_min = float(
+    minimum = float(
         np.min(score)
     )
 
-    score_max = float(
+    maximum = float(
         np.max(score)
     )
 
-    if score_max > score_min:
-        score_normalized = (
-            score - score_min
+    if maximum > minimum:
+        normalized = (
+            score - minimum
         ) / (
-            score_max - score_min
+            maximum - minimum
         )
     else:
-        score_normalized = np.zeros_like(
+        normalized = np.zeros_like(
             score,
             dtype=np.float32,
         )
 
-    return (
-        score_normalized.astype(np.float32),
-        gradient_x,
+    normalized = np.nan_to_num(
+        normalized,
+        nan=0.0,
+        posinf=0.0,
+        neginf=0.0,
+    )
+
+    return normalized.astype(
+        np.float32
     )
 
 
 # ============================================================
-# DYNAMIC-PROGRAMMING BOUNDARY DETECTION
+# ONE-DIMENSIONAL PATH SMOOTHING
 # ============================================================
 
-def trace_optimal_vertical_path(
+def rolling_median(
+    values,
+    window_size,
+):
+    """
+    Apply a one-dimensional rolling median using NumPy.
+
+    This replaces cv2.medianBlur(), which caused the Streamlit Cloud
+    error when applied to a one-column floating-point array.
+    """
+    values = np.asarray(
+        values,
+        dtype=np.float64,
+    )
+
+    number_of_values = len(
+        values
+    )
+
+    if number_of_values < 3:
+        return values.copy()
+
+    window_size = int(
+        window_size
+    )
+
+    if window_size < 3:
+        window_size = 3
+
+    if window_size % 2 == 0:
+        window_size += 1
+
+    if window_size > number_of_values:
+        window_size = (
+            number_of_values
+            if number_of_values % 2 == 1
+            else number_of_values - 1
+        )
+
+    if window_size < 3:
+        return values.copy()
+
+    padding = window_size // 2
+
+    padded = np.pad(
+        values,
+        padding,
+        mode="edge",
+    )
+
+    result = np.empty_like(
+        values
+    )
+
+    for index in range(
+        number_of_values
+    ):
+        result[index] = np.median(
+            padded[
+                index:index + window_size
+            ]
+        )
+
+    return result
+
+
+def moving_average(
+    values,
+    window_size,
+):
+    """
+    Apply a centered moving average using NumPy convolution.
+    """
+    values = np.asarray(
+        values,
+        dtype=np.float64,
+    )
+
+    number_of_values = len(
+        values
+    )
+
+    if number_of_values < 3:
+        return values.copy()
+
+    window_size = int(
+        window_size
+    )
+
+    if window_size < 3:
+        window_size = 3
+
+    if window_size % 2 == 0:
+        window_size += 1
+
+    if window_size > number_of_values:
+        window_size = (
+            number_of_values
+            if number_of_values % 2 == 1
+            else number_of_values - 1
+        )
+
+    if window_size < 3:
+        return values.copy()
+
+    kernel = np.ones(
+        window_size,
+        dtype=np.float64,
+    )
+
+    kernel /= np.sum(
+        kernel
+    )
+
+    padding = window_size // 2
+
+    padded = np.pad(
+        values,
+        padding,
+        mode="edge",
+    )
+
+    result = np.convolve(
+        padded,
+        kernel,
+        mode="valid",
+    )
+
+    return result
+
+
+def smooth_path(
+    path_x,
+    smoothing_window,
+    polynomial_order=2,
+):
+    """
+    Smooth a detected boundary represented as x(y).
+
+    Step 1:
+        Rolling median removes isolated sideways jumps.
+
+    Step 2:
+        Moving average produces a smooth boundary suitable for
+        tangent and normal calculations.
+
+    polynomial_order is retained for compatibility with earlier calls.
+    """
+    del polynomial_order
+
+    path_x = np.asarray(
+        path_x,
+        dtype=np.float64,
+    )
+
+    if len(path_x) < 5:
+        return path_x.astype(
+            np.float32
+        )
+
+    smoothing_window = int(
+        smoothing_window
+    )
+
+    if smoothing_window % 2 == 0:
+        smoothing_window += 1
+
+    smoothing_window = max(
+        3,
+        smoothing_window,
+    )
+
+    median_window = min(
+        smoothing_window,
+        31,
+    )
+
+    if median_window % 2 == 0:
+        median_window -= 1
+
+    median_smoothed = rolling_median(
+        path_x,
+        median_window,
+    )
+
+    average_window = max(
+        3,
+        smoothing_window // 2,
+    )
+
+    if average_window % 2 == 0:
+        average_window += 1
+
+    final_smoothed = moving_average(
+        median_smoothed,
+        average_window,
+    )
+
+    final_smoothed = np.nan_to_num(
+        final_smoothed,
+        nan=0.0,
+        posinf=0.0,
+        neginf=0.0,
+    )
+
+    return final_smoothed.astype(
+        np.float32
+    )
+
+
+# ============================================================
+# DYNAMIC-PROGRAMMING PATH TRACING
+# ============================================================
+
+def trace_vertical_boundary(
     score_image,
     smoothness_penalty,
     maximum_horizontal_step,
@@ -356,22 +649,27 @@ def trace_optimal_vertical_path(
     x_max,
 ):
     """
-    Trace one continuous approximately vertical boundary.
+    Find one continuous approximately vertical path.
 
-    For every row, the algorithm selects one x coordinate. The score
-    rewards strong image edges, while the penalty discourages large
-    horizontal jumps between neighboring rows.
+    Strong image transitions increase the score. Sideways jumps
+    decrease the score.
     """
     height, width = score_image.shape
 
-    x_min = max(
-        0,
-        int(x_min),
+    x_min = int(
+        np.clip(
+            x_min,
+            0,
+            width - 1,
+        )
     )
 
-    x_max = min(
-        width - 1,
-        int(x_max),
+    x_max = int(
+        np.clip(
+            x_max,
+            0,
+            width - 1,
+        )
     )
 
     if x_max <= x_min:
@@ -384,7 +682,7 @@ def trace_optimal_vertical_path(
 
     local_width = local_score.shape[1]
 
-    accumulated_score = np.full(
+    accumulated = np.full(
         (
             height,
             local_width,
@@ -393,28 +691,28 @@ def trace_optimal_vertical_path(
         dtype=np.float32,
     )
 
-    back_pointer = np.zeros(
+    previous_x = np.zeros(
         (
             height,
             local_width,
         ),
-        dtype=np.int16,
+        dtype=np.int32,
     )
 
-    accumulated_score[0] = (
-        local_score[0]
+    accumulated[0, :] = (
+        local_score[0, :]
     )
 
-    horizontal_offsets = np.arange(
-        -maximum_horizontal_step,
-        maximum_horizontal_step + 1,
-        dtype=int,
+    offsets = np.arange(
+        -int(maximum_horizontal_step),
+        int(maximum_horizontal_step) + 1,
+        dtype=np.int32,
     )
 
-    offset_penalties = (
-        smoothness_penalty
+    penalties = (
+        float(smoothness_penalty)
         * np.abs(
-            horizontal_offsets
+            offsets
         )
     )
 
@@ -422,82 +720,78 @@ def trace_optimal_vertical_path(
         1,
         height,
     ):
-        previous_row = accumulated_score[
+        previous_scores = accumulated[
             row - 1
         ]
 
-        for x_position in range(
+        for current_x in range(
             local_width
         ):
-            candidate_positions = (
-                x_position
-                + horizontal_offsets
+            candidate_x = (
+                current_x + offsets
             )
 
             valid = (
-                (candidate_positions >= 0)
+                (candidate_x >= 0)
                 &
-                (
-                    candidate_positions
-                    < local_width
-                )
+                (candidate_x < local_width)
             )
 
-            valid_positions = (
-                candidate_positions[valid]
-            )
+            candidate_x = candidate_x[
+                valid
+            ]
 
-            valid_penalties = (
-                offset_penalties[valid]
-            )
+            candidate_penalties = penalties[
+                valid
+            ]
 
             candidate_scores = (
-                previous_row[
-                    valid_positions
+                previous_scores[
+                    candidate_x
                 ]
-                - valid_penalties
+                - candidate_penalties
             )
 
-            best_candidate_index = int(
+            best_index = int(
                 np.argmax(
                     candidate_scores
                 )
             )
 
             best_previous_x = int(
-                valid_positions[
-                    best_candidate_index
+                candidate_x[
+                    best_index
                 ]
             )
 
-            accumulated_score[
+            accumulated[
                 row,
-                x_position,
+                current_x,
             ] = (
                 local_score[
                     row,
-                    x_position,
+                    current_x,
                 ]
                 + candidate_scores[
-                    best_candidate_index
+                    best_index
                 ]
             )
 
-            back_pointer[
+            previous_x[
                 row,
-                x_position,
+                current_x,
             ] = best_previous_x
 
-    end_x = int(
+    final_x = int(
         np.argmax(
-            accumulated_score[-1]
+            accumulated[-1, :]
         )
     )
 
-    path_score = float(
-        accumulated_score[
+    normalized_path_score = float(
+        accumulated[
             -1,
-            end_x,
+            final_x,
         ]
         / max(
             height,
@@ -505,16 +799,16 @@ def trace_optimal_vertical_path(
         )
     )
 
-    path_x = np.zeros(
+    path = np.zeros(
         height,
         dtype=np.float32,
     )
 
-    path_x[-1] = (
-        end_x + x_min
-    )
+    current_x = final_x
 
-    current_x = end_x
+    path[-1] = float(
+        current_x + x_min
+    )
 
     for row in range(
         height - 1,
@@ -522,35 +816,40 @@ def trace_optimal_vertical_path(
         -1,
     ):
         current_x = int(
-            back_pointer[
+            previous_x[
                 row,
                 current_x,
             ]
         )
 
-        path_x[
+        path[
             row - 1
-        ] = (
+        ] = float(
             current_x + x_min
         )
 
-    return path_x, path_score
+    return (
+        path,
+        normalized_path_score,
+    )
 
 
-def suppress_detected_path(
+def suppress_path(
     score_image,
     path_x,
     suppression_radius,
 ):
     """
-    Suppress a region around an already detected path so that the next
-    search finds a different candidate boundary.
+    Remove the score around a detected path before detecting the
+    next candidate.
     """
     suppressed = score_image.copy()
 
     height, width = suppressed.shape
 
-    for row in range(height):
+    for row in range(
+        height
+    ):
         center_x = int(
             round(
                 path_x[row]
@@ -559,128 +858,48 @@ def suppress_detected_path(
 
         start_x = max(
             0,
-            center_x - suppression_radius,
+            center_x - int(suppression_radius),
         )
 
         end_x = min(
             width,
-            center_x + suppression_radius + 1,
+            center_x + int(suppression_radius) + 1,
         )
 
         suppressed[
             row,
-            start_x:end_x,
+            start_x:end_x
         ] = 0.0
 
     return suppressed
 
 
-def smooth_path(
-    path_x,
-    smoothing_window,
-    polynomial_order,
-):
-    """
-    Smooth a detected boundary using a Savitzky-Golay-like local
-    polynomial fit implemented with OpenCV-compatible NumPy operations.
-
-    A moving median is applied first, followed by Gaussian smoothing.
-    """
-    number_of_rows = len(
-        path_x
-    )
-
-    if number_of_rows < 5:
-        return path_x.copy()
-
-    window = int(
-        smoothing_window
-    )
-
-    if window % 2 == 0:
-        window += 1
-
-    window = max(
-        3,
-        window,
-    )
-
-    window = min(
-        window,
-        number_of_rows
-        if number_of_rows % 2 == 1
-        else number_of_rows - 1,
-    )
-
-    path_float = path_x.astype(
-        np.float32
-    )
-
-    median_kernel = min(
-        window,
-        31,
-    )
-
-    if median_kernel % 2 == 0:
-        median_kernel -= 1
-
-    if median_kernel >= 3:
-        median_smoothed = cv2.medianBlur(
-            path_float.reshape(
-                -1,
-                1,
-            ),
-            median_kernel,
-        ).reshape(-1)
-    else:
-        median_smoothed = path_float
-
-    gaussian_window = max(
-        3,
-        window,
-    )
-
-    if gaussian_window % 2 == 0:
-        gaussian_window += 1
-
-    gaussian_smoothed = cv2.GaussianBlur(
-        median_smoothed.reshape(
-            -1,
-            1,
-        ),
-        (
-            1,
-            gaussian_window,
-        ),
-        0,
-    ).reshape(-1)
-
-    return gaussian_smoothed
-
-
 def calculate_path_quality(
-    original_score,
+    score_image,
     path_x,
+    strong_edge_threshold,
 ):
     """
-    Calculate the average edge score along one detected path.
+    Calculate edge-strength statistics along a candidate path.
     """
-    height, width = original_score.shape
+    height, width = score_image.shape
 
     rows = np.arange(
         height,
-        dtype=int,
+        dtype=np.int32,
     )
 
     columns = np.clip(
         np.round(
             path_x
-        ).astype(int),
+        ).astype(
+            np.int32
+        ),
         0,
         width - 1,
     )
 
-    path_scores = original_score[
+    scores = score_image[
         rows,
         columns,
     ]
@@ -688,22 +907,23 @@ def calculate_path_quality(
     return {
         "mean_score": float(
             np.mean(
-                path_scores
+                scores
             )
         ),
         "median_score": float(
             np.median(
-                path_scores
+                scores
             )
         ),
         "minimum_score": float(
             np.min(
-                path_scores
+                scores
             )
         ),
         "strong_fraction": float(
             np.mean(
-                path_scores >= 0.25
+                scores
+                >= strong_edge_threshold
             )
         ),
     }
@@ -717,13 +937,16 @@ def detect_candidate_boundaries(
     suppression_radius,
     x_min_fraction,
     x_max_fraction,
-    path_smoothing_window,
+    smoothing_window,
+    minimum_mean_edge_score,
+    minimum_strong_fraction,
+    strong_edge_threshold,
 ):
     """
     Detect multiple candidate boundaries.
 
-    After detecting each boundary, the local score around it is
-    suppressed before finding the next one.
+    Candidates that do not meet the selected quality criteria remain
+    excluded from the final list.
     """
     height, width = score_image.shape
 
@@ -733,72 +956,113 @@ def detect_candidate_boundaries(
 
     x_max = int(
         width * x_max_fraction
+    ) - 1
+
+    x_min = int(
+        np.clip(
+            x_min,
+            0,
+            width - 1,
+        )
+    )
+
+    x_max = int(
+        np.clip(
+            x_max,
+            x_min + 1,
+            width - 1,
+        )
     )
 
     working_score = score_image.copy()
 
-    candidates = []
+    detected = []
 
-    for candidate_index in range(
-        number_of_boundaries
+    maximum_attempts = max(
+        int(number_of_boundaries) * 3,
+        int(number_of_boundaries),
+    )
+
+    for _ in range(
+        maximum_attempts
     ):
-        path_x, path_score = (
-            trace_optimal_vertical_path(
-                score_image=working_score,
-                smoothness_penalty=smoothness_penalty,
-                maximum_horizontal_step=maximum_horizontal_step,
-                x_min=x_min,
-                x_max=x_max,
-            )
+        if len(detected) >= number_of_boundaries:
+            break
+
+        raw_path, path_score = trace_vertical_boundary(
+            score_image=working_score,
+            smoothness_penalty=smoothness_penalty,
+            maximum_horizontal_step=maximum_horizontal_step,
+            x_min=x_min,
+            x_max=x_max,
         )
 
-        if path_x is None:
+        if raw_path is None:
             break
 
         smoothed_path = smooth_path(
-            path_x,
-            smoothing_window=path_smoothing_window,
+            raw_path,
+            smoothing_window=smoothing_window,
             polynomial_order=2,
         )
 
+        smoothed_path = np.clip(
+            smoothed_path,
+            0,
+            width - 1,
+        )
+
         quality = calculate_path_quality(
-            original_score=score_image,
+            score_image=score_image,
             path_x=smoothed_path,
+            strong_edge_threshold=(
+                strong_edge_threshold
+            ),
         )
 
-        candidates.append(
-            {
-                "x": smoothed_path,
-                "raw_x": path_x,
-                "dynamic_score": path_score,
-                "quality": quality,
-            }
+        accepted = (
+            quality["mean_score"]
+            >= minimum_mean_edge_score
+            and
+            quality["strong_fraction"]
+            >= minimum_strong_fraction
         )
 
-        working_score = suppress_detected_path(
+        if accepted:
+            detected.append(
+                {
+                    "x": smoothed_path,
+                    "raw_x": raw_path,
+                    "dynamic_score": float(
+                        path_score
+                    ),
+                    "quality": quality,
+                }
+            )
+
+        working_score = suppress_path(
             score_image=working_score,
             path_x=smoothed_path,
             suppression_radius=suppression_radius,
         )
 
-    candidates = sorted(
-        candidates,
-        key=lambda candidate: float(
+    detected = sorted(
+        detected,
+        key=lambda item: float(
             np.median(
-                candidate["x"]
+                item["x"]
             )
         ),
     )
 
     for index, candidate in enumerate(
-        candidates,
+        detected,
         start=1,
     ):
+        candidate["index"] = index
         candidate["name"] = (
             f"Boundary {index}"
         )
-
-        candidate["index"] = index
 
         candidate["median_x"] = float(
             np.median(
@@ -807,15 +1071,13 @@ def detect_candidate_boundaries(
         )
 
         candidate["color"] = (
-            BOUNDARY_COLORS_RGB[
+            BOUNDARY_COLORS[
                 (index - 1)
-                % len(
-                    BOUNDARY_COLORS_RGB
-                )
+                % len(BOUNDARY_COLORS)
             ]
         )
 
-    return candidates
+    return detected
 
 
 # ============================================================
@@ -824,58 +1086,31 @@ def detect_candidate_boundaries(
 
 def boundary_to_points(
     boundary_x,
-    top_exclusion_fraction=0.0,
-    bottom_exclusion_fraction=0.0,
 ):
     """
-    Convert x(y) boundary representation into x, y points.
+    Convert x(y) representation to an array of x, y coordinates.
     """
-    height = len(
-        boundary_x
+    y_values = np.arange(
+        len(boundary_x),
+        dtype=np.float64,
     )
-
-    start_row = int(
-        height * top_exclusion_fraction
-    )
-
-    end_row = int(
-        height
-        * (
-            1.0
-            - bottom_exclusion_fraction
-        )
-    )
-
-    rows = np.arange(
-        start_row,
-        end_row,
-        dtype=np.float32,
-    )
-
-    columns = boundary_x[
-        start_row:end_row
-    ].astype(np.float32)
 
     return np.column_stack(
         [
-            columns,
-            rows,
+            boundary_x.astype(
+                np.float64
+            ),
+            y_values,
         ]
     )
 
 
-def calculate_boundary_tangents(
+def calculate_tangents(
     boundary_points,
 ):
     """
-    Calculate normalized tangent vectors along a boundary.
+    Calculate normalized local tangent vectors.
     """
-    if len(boundary_points) < 3:
-        return np.empty(
-            (0, 2),
-            dtype=np.float32,
-        )
-
     derivative_x = np.gradient(
         boundary_points[:, 0]
     )
@@ -889,8 +1124,6 @@ def calculate_boundary_tangents(
             derivative_x,
             derivative_y,
         ]
-    ).astype(
-        np.float32
     )
 
     magnitudes = np.linalg.norm(
@@ -906,23 +1139,15 @@ def calculate_boundary_tangents(
     return tangents / magnitudes
 
 
-def calculate_boundary_normals(
+def calculate_normals(
     boundary_points,
 ):
     """
-    Calculate normalized local normal vectors.
-
-    For tangent (tx, ty), one normal is (-ty, tx).
+    Calculate normalized vectors perpendicular to the boundary.
     """
-    tangents = calculate_boundary_tangents(
+    tangents = calculate_tangents(
         boundary_points
     )
-
-    if len(tangents) == 0:
-        return np.empty(
-            (0, 2),
-            dtype=np.float32,
-        )
 
     normals = np.column_stack(
         [
@@ -949,30 +1174,25 @@ def cross_product_2d(
     vector_b,
 ):
     """
-    Scalar two-dimensional cross product.
+    Return the scalar cross product in two dimensions.
     """
     return (
-        vector_a[0]
-        * vector_b[1]
-        - vector_a[1]
-        * vector_b[0]
+        vector_a[0] * vector_b[1]
+        - vector_a[1] * vector_b[0]
     )
 
 
-def intersect_line_with_segment(
+def intersect_line_and_segment(
     line_origin,
     line_direction,
     segment_start,
     segment_end,
 ):
     """
-    Intersect an infinite line with a finite line segment.
-
-    Returns the signed distance parameter and intersection point.
+    Intersect an infinite line with a finite segment.
     """
     segment_direction = (
-        segment_end
-        - segment_start
+        segment_end - segment_start
     )
 
     denominator = cross_product_2d(
@@ -980,14 +1200,11 @@ def intersect_line_with_segment(
         segment_direction,
     )
 
-    if abs(
-        denominator
-    ) < 1e-12:
+    if abs(denominator) < 1e-12:
         return None
 
     difference = (
-        segment_start
-        - line_origin
+        segment_start - line_origin
     )
 
     line_parameter = (
@@ -1012,29 +1229,27 @@ def intersect_line_with_segment(
     ):
         return None
 
-    intersection_point = (
+    intersection = (
         line_origin
         + line_parameter
         * line_direction
     )
 
     return (
-        float(
-            line_parameter
-        ),
-        intersection_point,
+        float(line_parameter),
+        intersection,
     )
 
 
-def find_closest_normal_intersection(
+def find_closest_intersection(
     line_origin,
     normal_direction,
     target_points,
     maximum_distance_pixels,
 ):
     """
-    Find the closest valid intersection between a normal line and the
-    target boundary.
+    Find the closest intersection of a normal line with the target
+    boundary.
     """
     best_result = None
     best_distance = np.inf
@@ -1042,7 +1257,7 @@ def find_closest_normal_intersection(
     for segment_index in range(
         len(target_points) - 1
     ):
-        result = intersect_line_with_segment(
+        result = intersect_line_and_segment(
             line_origin=line_origin,
             line_direction=normal_direction,
             segment_start=target_points[
@@ -1056,32 +1271,30 @@ def find_closest_normal_intersection(
         if result is None:
             continue
 
-        signed_distance, intersection_point = (
-            result
-        )
+        signed_distance, intersection = result
 
-        distance = abs(
+        absolute_distance = abs(
             signed_distance
         )
 
-        if distance < 0.5:
+        if absolute_distance < 0.5:
             continue
 
-        if distance > maximum_distance_pixels:
+        if absolute_distance > maximum_distance_pixels:
             continue
 
-        if distance < best_distance:
-            best_distance = distance
+        if absolute_distance < best_distance:
+            best_distance = absolute_distance
 
             best_result = {
-                "signed_distance_px": (
+                "signed_distance_px": float(
                     signed_distance
                 ),
-                "distance_px": distance,
-                "intersection": (
-                    intersection_point
+                "distance_px": float(
+                    absolute_distance
                 ),
-                "target_segment_index": (
+                "intersection": intersection,
+                "target_segment_index": int(
                     segment_index
                 ),
             }
@@ -1089,7 +1302,7 @@ def find_closest_normal_intersection(
     return best_result
 
 
-def calculate_normal_thickness(
+def calculate_normal_distances(
     reference_boundary_x,
     target_boundary_x,
     micrometres_per_pixel,
@@ -1099,26 +1312,22 @@ def calculate_normal_thickness(
     maximum_distance_pixels,
 ):
     """
-    Measure distance between selected boundaries along local normals to
-    the selected reference boundary.
+    Measure distance from the reference boundary to the target boundary
+    along local normals to the reference boundary.
     """
     reference_points = boundary_to_points(
-        reference_boundary_x,
-        top_exclusion_fraction=0.0,
-        bottom_exclusion_fraction=0.0,
+        reference_boundary_x
     )
 
     target_points = boundary_to_points(
-        target_boundary_x,
-        top_exclusion_fraction=0.0,
-        bottom_exclusion_fraction=0.0,
+        target_boundary_x
     )
 
-    normals = calculate_boundary_normals(
+    tangents = calculate_tangents(
         reference_points
     )
 
-    tangents = calculate_boundary_tangents(
+    normals = calculate_normals(
         reference_points
     )
 
@@ -1138,30 +1347,34 @@ def calculate_normal_thickness(
         )
     )
 
-    rows = []
+    start_row = int(
+        np.clip(
+            start_row,
+            0,
+            height - 1,
+        )
+    )
+
+    end_row = int(
+        np.clip(
+            end_row,
+            start_row + 1,
+            height,
+        )
+    )
+
+    measurement_rows = []
 
     measurement_number = 0
 
     for row_index in range(
         start_row,
         end_row,
-        measurement_spacing_rows,
+        int(measurement_spacing_rows),
     ):
-        if (
-            row_index >= len(
-                reference_points
-            )
-            or row_index >= len(
-                normals
-            )
-        ):
-            continue
-
-        reference_point = (
-            reference_points[
-                row_index
-            ]
-        )
+        reference_point = reference_points[
+            row_index
+        ]
 
         normal = normals[
             row_index
@@ -1171,8 +1384,8 @@ def calculate_normal_thickness(
             row_index
         ].copy()
 
-        intersection = (
-            find_closest_normal_intersection(
+        intersection_result = (
+            find_closest_intersection(
                 line_origin=reference_point,
                 normal_direction=normal,
                 target_points=target_points,
@@ -1182,24 +1395,28 @@ def calculate_normal_thickness(
             )
         )
 
-        if intersection is None:
+        if intersection_result is None:
             continue
 
         if (
-            intersection[
+            intersection_result[
                 "signed_distance_px"
             ]
             < 0
         ):
             normal *= -1.0
 
-        target_point = intersection[
-            "intersection"
-        ]
+        intersection_point = (
+            intersection_result[
+                "intersection"
+            ]
+        )
 
-        thickness_pixels = intersection[
-            "distance_px"
-        ]
+        thickness_pixels = (
+            intersection_result[
+                "distance_px"
+            ]
+        )
 
         thickness_micrometres = (
             thickness_pixels
@@ -1219,15 +1436,17 @@ def calculate_normal_thickness(
             )
         )
 
-        angle_degrees = math.degrees(
-            math.acos(
-                dot_product
+        normal_angle_degrees = (
+            math.degrees(
+                math.acos(
+                    dot_product
+                )
             )
         )
 
         measurement_number += 1
 
-        rows.append(
+        measurement_rows.append(
             {
                 "measurement_number": (
                     measurement_number
@@ -1242,10 +1461,10 @@ def calculate_normal_thickness(
                     reference_point[1]
                 ),
                 "target_x_px": float(
-                    target_point[0]
+                    intersection_point[0]
                 ),
                 "target_y_px": float(
-                    target_point[1]
+                    intersection_point[1]
                 ),
                 "normal_x": float(
                     normal[0]
@@ -1253,36 +1472,34 @@ def calculate_normal_thickness(
                 "normal_y": float(
                     normal[1]
                 ),
-                "normal_to_tangent_angle_deg": (
-                    float(
-                        angle_degrees
-                    )
+                "normal_to_tangent_angle_deg": float(
+                    normal_angle_degrees
                 ),
-                "thickness_px": float(
+                "distance_px": float(
                     thickness_pixels
                 ),
-                "thickness_um": float(
+                "distance_um": float(
                     thickness_micrometres
                 ),
             }
         )
 
     return pd.DataFrame(
-        rows
+        measurement_rows
     )
 
 
 # ============================================================
-# FILTERING
+# RESULT FILTERING
 # ============================================================
 
-def filter_measurements_by_percentile(
+def filter_distance_outliers(
     measurements,
     lower_percentile,
     upper_percentile,
 ):
     """
-    Remove optional lower and upper percentile extremes.
+    Filter optional percentile extremes.
     """
     if measurements.empty:
         return (
@@ -1294,7 +1511,7 @@ def filter_measurements_by_percentile(
     lower_limit = float(
         np.percentile(
             measurements[
-                "thickness_um"
+                "distance_um"
             ],
             lower_percentile,
         )
@@ -1303,7 +1520,7 @@ def filter_measurements_by_percentile(
     upper_limit = float(
         np.percentile(
             measurements[
-                "thickness_um"
+                "distance_um"
             ],
             upper_percentile,
         )
@@ -1312,14 +1529,14 @@ def filter_measurements_by_percentile(
     filtered = measurements[
         (
             measurements[
-                "thickness_um"
+                "distance_um"
             ]
             >= lower_limit
         )
         &
         (
             measurements[
-                "thickness_um"
+                "distance_um"
             ]
             <= upper_limit
         )
@@ -1333,7 +1550,7 @@ def filter_measurements_by_percentile(
 
 
 # ============================================================
-# VISUALIZATION
+# VISUALIZATION FUNCTIONS
 # ============================================================
 
 def draw_boundary(
@@ -1343,104 +1560,81 @@ def draw_boundary(
     thickness=2,
 ):
     """
-    Draw one candidate boundary on an RGB image.
+    Draw a boundary onto an RGB image.
     """
-    output = image
+    points = np.column_stack(
+        [
+            np.round(
+                boundary_x
+            ).astype(
+                np.int32
+            ),
+            np.arange(
+                len(boundary_x),
+                dtype=np.int32,
+            ),
+        ]
+    )
 
-    points = []
-
-    for row, column in enumerate(
-        boundary_x
-    ):
-        points.append(
-            [
-                int(
-                    round(
-                        column
-                    )
-                ),
-                int(row),
-            ]
-        )
-
-    points_array = np.asarray(
-        points,
-        dtype=np.int32,
-    ).reshape(
+    points = points.reshape(
         -1,
         1,
         2,
     )
 
     cv2.polylines(
-        output,
-        [
-            points_array
-        ],
+        image,
+        [points],
         isClosed=False,
         color=color,
-        thickness=thickness,
+        thickness=int(thickness),
         lineType=cv2.LINE_AA,
     )
-
-    return output
 
 
 def create_candidate_overlay(
     rgb_image,
     candidates,
-    label_font_scale,
 ):
     """
-    Overlay all automatically detected candidate boundaries.
+    Overlay all candidate boundaries and labels.
     """
     overlay = rgb_image.copy()
 
     height, width = overlay.shape[:2]
 
     for candidate in candidates:
-        color = candidate[
-            "color"
-        ]
-
-        boundary_x = candidate[
-            "x"
-        ]
-
         draw_boundary(
             overlay,
-            boundary_x,
-            color,
+            candidate["x"],
+            candidate["color"],
             thickness=2,
         )
 
         label_row = int(
-            min(
-                max(
-                    20
-                    + (
-                        candidate["index"]
-                        - 1
-                    )
-                    * 35,
-                    20,
-                ),
+            np.clip(
+                25
+                + (
+                    candidate["index"] - 1
+                )
+                * 30,
+                20,
                 height - 10,
             )
         )
 
-        label_x = int(
+        boundary_column = int(
             np.clip(
-                boundary_x[
+                candidate["x"][
                     min(
                         label_row,
                         len(
-                            boundary_x
+                            candidate["x"]
                         ) - 1,
                     )
                 ],
                 5,
-                width - 120,
+                width - 130,
             )
         )
 
@@ -1448,12 +1642,12 @@ def create_candidate_overlay(
             overlay,
             candidate["name"],
             (
-                label_x + 5,
+                boundary_column + 5,
                 label_row,
             ),
             cv2.FONT_HERSHEY_SIMPLEX,
-            label_font_scale,
-            color,
+            0.5,
+            candidate["color"],
             2,
             cv2.LINE_AA,
         )
@@ -1469,7 +1663,7 @@ def create_selected_overlay(
     display_every,
 ):
     """
-    Draw the selected boundaries and normal measurement lines.
+    Show selected boundaries and local normal measurements.
     """
     overlay = rgb_image.copy()
 
@@ -1482,6 +1676,12 @@ def create_selected_overlay(
     target_color = (
         255,
         0,
+        255,
+    )
+
+    measurement_color = (
+        0,
+        191,
         255,
     )
 
@@ -1500,11 +1700,13 @@ def create_selected_overlay(
     )
 
     if not measurements.empty:
-        displayed = measurements.iloc[
-            ::display_every
-        ]
+        displayed_measurements = (
+            measurements.iloc[
+                ::int(display_every)
+            ]
+        )
 
-        for _, row in displayed.iterrows():
+        for _, row in displayed_measurements.iterrows():
             start_point = (
                 int(
                     round(
@@ -1543,11 +1745,7 @@ def create_selected_overlay(
                 overlay,
                 start_point,
                 end_point,
-                (
-                    0,
-                    191,
-                    255,
-                ),
+                measurement_color,
                 1,
                 cv2.LINE_AA,
             )
@@ -1575,7 +1773,7 @@ def create_score_heatmap(
     score_image,
 ):
     """
-    Convert score image into an RGB heatmap.
+    Convert the edge-score image into an RGB heatmap.
     """
     score_uint8 = np.clip(
         score_image * 255.0,
@@ -1596,11 +1794,11 @@ def create_score_heatmap(
     )
 
 
-def create_thickness_plot(
+def create_distance_profile_plot(
     measurements,
 ):
     """
-    Plot thickness against vertical image position.
+    Plot distance against image position.
     """
     figure, axis = plt.subplots(
         figsize=(
@@ -1615,24 +1813,24 @@ def create_thickness_plot(
                 "reference_y_px"
             ],
             measurements[
-                "thickness_um"
+                "distance_um"
             ],
             marker="o",
             markersize=3,
             linewidth=1.2,
         )
 
-        mean_value = measurements[
-            "thickness_um"
+        mean_distance = measurements[
+            "distance_um"
         ].mean()
 
         axis.axhline(
-            mean_value,
+            mean_distance,
             linestyle="--",
             linewidth=1.5,
             label=(
                 f"Mean = "
-                f"{mean_value:.1f} µm"
+                f"{mean_distance:.1f} µm"
             ),
         )
 
@@ -1647,7 +1845,7 @@ def create_thickness_plot(
     )
 
     axis.set_title(
-        "Thickness profile between selected boundaries"
+        "Distance between selected boundaries"
     )
 
     axis.grid(
@@ -1659,11 +1857,11 @@ def create_thickness_plot(
     return figure
 
 
-def create_histogram(
+def create_distance_histogram(
     measurements,
 ):
     """
-    Plot thickness distribution.
+    Plot the distribution of measured distances.
     """
     figure, axis = plt.subplots(
         figsize=(
@@ -1689,38 +1887,38 @@ def create_histogram(
 
         axis.hist(
             measurements[
-                "thickness_um"
+                "distance_um"
             ],
             bins=number_of_bins,
             edgecolor="black",
             alpha=0.8,
         )
 
-        mean_value = measurements[
-            "thickness_um"
+        mean_distance = measurements[
+            "distance_um"
         ].mean()
 
-        median_value = measurements[
-            "thickness_um"
+        median_distance = measurements[
+            "distance_um"
         ].median()
 
         axis.axvline(
-            mean_value,
+            mean_distance,
             linestyle="--",
             linewidth=1.5,
             label=(
                 f"Mean = "
-                f"{mean_value:.1f} µm"
+                f"{mean_distance:.1f} µm"
             ),
         )
 
         axis.axvline(
-            median_value,
+            median_distance,
             linestyle=":",
             linewidth=1.5,
             label=(
                 f"Median = "
-                f"{median_value:.1f} µm"
+                f"{median_distance:.1f} µm"
             ),
         )
 
@@ -1735,7 +1933,7 @@ def create_histogram(
     )
 
     axis.set_title(
-        "Thickness distribution"
+        "Distance distribution"
     )
 
     figure.tight_layout()
@@ -1744,7 +1942,7 @@ def create_histogram(
 
 
 # ============================================================
-# APP HEADING
+# APPLICATION HEADER
 # ============================================================
 
 st.title(
@@ -1753,24 +1951,23 @@ st.title(
 
 st.write(
     """
-    This application automatically finds several long candidate
-    boundaries in a scleral profile. You select which two boundaries
-    define the tissue region to measure.
+    This application automatically detects several long candidate
+    boundaries in a scleral profile. Select the two candidate boundaries
+    that define the tissue region you want to measure.
     """
 )
 
 st.info(
     """
-    Candidate boundaries are image-intensity transitions. The program
-    labels them Boundary 1, Boundary 2, and so on. You decide which
-    boundaries correspond to the anatomical limits relevant to your
-    measurement.
+    Candidate boundaries represent image-intensity transitions, not
+    automatically identified anatomical layers. Visually inspect each
+    detected line before selecting the measurement pair.
     """
 )
 
 
 # ============================================================
-# SIDEBAR: FILE UPLOAD
+# IMAGE UPLOAD
 # ============================================================
 
 st.sidebar.header(
@@ -1812,7 +2009,7 @@ st.sidebar.write(
 
 
 # ============================================================
-# SIDEBAR: CROP
+# CROP
 # ============================================================
 
 st.sidebar.header(
@@ -1878,7 +2075,7 @@ if (
     st.stop()
 
 
-crop_rgb = crop_array(
+crop_rgb = crop_image(
     rgb_image,
     x_start,
     x_end,
@@ -1886,7 +2083,7 @@ crop_rgb = crop_array(
     y_end,
 )
 
-crop_gray = crop_array(
+crop_gray = crop_image(
     gray_image,
     x_start,
     x_end,
@@ -1898,9 +2095,19 @@ crop_height, crop_width = (
     crop_gray.shape
 )
 
+if (
+    crop_width < 20
+    or crop_height < 20
+):
+    st.error(
+        "The selected crop is too small for boundary detection."
+    )
+
+    st.stop()
+
 
 # ============================================================
-# SIDEBAR: CALIBRATION
+# CALIBRATION
 # ============================================================
 
 st.sidebar.header(
@@ -1916,7 +2123,7 @@ calibration_method = st.sidebar.radio(
 )
 
 if calibration_method == "Scale bar":
-    scale_bar_micrometres = (
+    scale_bar_value_um = (
         st.sidebar.number_input(
             "Scale-bar value (µm)",
             min_value=0.001,
@@ -1926,7 +2133,7 @@ if calibration_method == "Scale bar":
         )
     )
 
-    scale_bar_pixels = (
+    scale_bar_length_pixels = (
         st.sidebar.number_input(
             "Scale-bar length in original pixels",
             min_value=0.001,
@@ -1934,15 +2141,15 @@ if calibration_method == "Scale bar":
             step=1.0,
             format="%.3f",
             help=(
-                "Measure this length in the original image, "
-                "not from a screenshot."
+                "Measure this in the original exported image. "
+                "The default value is only a placeholder."
             ),
         )
     )
 
     micrometres_per_pixel = (
-        scale_bar_micrometres
-        / scale_bar_pixels
+        scale_bar_value_um
+        / scale_bar_length_pixels
     )
 
 else:
@@ -1957,7 +2164,7 @@ else:
     )
 
 st.sidebar.metric(
-    "Calibration",
+    "Current calibration",
     (
         f"{micrometres_per_pixel:.6f} "
         "µm/pixel"
@@ -1966,7 +2173,7 @@ st.sidebar.metric(
 
 
 # ============================================================
-# SIDEBAR: FRAME-LINE REMOVAL
+# FRAME-LINE SETTINGS
 # ============================================================
 
 st.sidebar.header(
@@ -1975,19 +2182,19 @@ st.sidebar.header(
 
 remove_horizontal_lines = (
     st.sidebar.checkbox(
-        "Remove bright horizontal frame lines",
+        "Remove bright horizontal lines",
         value=True,
     )
 )
 
 remove_vertical_lines = (
     st.sidebar.checkbox(
-        "Remove bright vertical frame lines",
+        "Remove bright vertical lines",
         value=True,
     )
 )
 
-line_brightness_threshold = (
+frame_brightness_threshold = (
     st.sidebar.slider(
         "Frame-line brightness threshold",
         min_value=150,
@@ -1997,9 +2204,9 @@ line_brightness_threshold = (
     )
 )
 
-minimum_line_fraction = (
+minimum_frame_fraction = (
     st.sidebar.slider(
-        "Minimum fraction occupied by frame line",
+        "Minimum fraction occupied by line",
         min_value=0.20,
         max_value=1.00,
         value=0.60,
@@ -2007,21 +2214,23 @@ minimum_line_fraction = (
     )
 )
 
-frame_line_radius = st.sidebar.slider(
-    "Frame-line replacement radius",
-    min_value=1,
-    max_value=10,
-    value=2,
-    step=1,
+frame_replacement_margin = (
+    st.sidebar.slider(
+        "Frame-line replacement margin",
+        min_value=0,
+        max_value=10,
+        value=2,
+        step=1,
+    )
 )
 
 
 # ============================================================
-# SIDEBAR: PREPROCESSING
+# AUTOMATIC DETECTION SETTINGS
 # ============================================================
 
 st.sidebar.header(
-    "5. Boundary detection"
+    "5. Automatic boundary detection"
 )
 
 gaussian_kernel_size = (
@@ -2034,34 +2243,40 @@ gaussian_kernel_size = (
     )
 )
 
-clahe_clip_limit = st.sidebar.slider(
-    "Local contrast enhancement",
-    min_value=0.5,
-    max_value=10.0,
-    value=2.0,
-    step=0.1,
+clahe_clip_limit = (
+    st.sidebar.slider(
+        "Local contrast enhancement",
+        min_value=0.5,
+        max_value=10.0,
+        value=2.0,
+        step=0.1,
+    )
 )
 
-clahe_grid_size = st.sidebar.slider(
-    "Local contrast grid",
-    min_value=2,
-    max_value=32,
-    value=8,
-    step=1,
+clahe_grid_size = (
+    st.sidebar.slider(
+        "Local contrast grid",
+        min_value=2,
+        max_value=32,
+        value=8,
+        step=1,
+    )
 )
 
-sobel_kernel_size = st.sidebar.selectbox(
-    "Edge-detection scale",
-    options=[
-        1,
-        3,
-        5,
-        7,
-    ],
-    index=1,
+sobel_kernel_size = (
+    st.sidebar.selectbox(
+        "Edge-detection scale",
+        options=[
+            1,
+            3,
+            5,
+            7,
+        ],
+        index=1,
+    )
 )
 
-vertical_smoothing_size = (
+vertical_averaging = (
     st.sidebar.slider(
         "Vertical edge averaging",
         min_value=1,
@@ -2071,27 +2286,21 @@ vertical_smoothing_size = (
     )
 )
 
-use_signed_gradient = (
-    st.sidebar.checkbox(
-        "Detect only one brightness-transition direction",
-        value=False,
-    )
-)
-
-gradient_direction = (
+transition_mode = (
     st.sidebar.selectbox(
         "Brightness-transition direction",
         options=[
+            "Both directions",
             "Dark to bright",
             "Bright to dark",
         ],
-        disabled=not use_signed_gradient,
+        index=0,
     )
 )
 
 number_of_boundaries = (
     st.sidebar.slider(
-        "Number of candidate boundaries",
+        "Maximum candidate boundaries",
         min_value=2,
         max_value=8,
         value=5,
@@ -2107,8 +2316,8 @@ smoothness_penalty = (
         value=0.10,
         step=0.01,
         help=(
-            "Increase if detected boundaries jump sideways. "
-            "Decrease if real boundaries curve strongly."
+            "Increase this if boundaries jump sideways. "
+            "Decrease it if true boundaries curve strongly."
         ),
     )
 )
@@ -2123,27 +2332,57 @@ maximum_horizontal_step = (
     )
 )
 
-suppression_radius = st.sidebar.slider(
-    "Minimum separation between candidates",
-    min_value=2,
-    max_value=100,
-    value=15,
-    step=1,
+candidate_separation = (
+    st.sidebar.slider(
+        "Minimum candidate separation",
+        min_value=2,
+        max_value=max(
+            2,
+            min(
+                100,
+                crop_width // 2,
+            ),
+        ),
+        value=min(
+            15,
+            max(
+                2,
+                crop_width // 4,
+            ),
+        ),
+        step=1,
+    )
 )
 
 path_smoothing_window = (
     st.sidebar.slider(
         "Final boundary smoothing",
         min_value=3,
-        max_value=101,
-        value=21,
+        max_value=max(
+            3,
+            min(
+                101,
+                crop_height
+                if crop_height % 2 == 1
+                else crop_height - 1,
+            ),
+        ),
+        value=min(
+            21,
+            max(
+                3,
+                crop_height
+                if crop_height % 2 == 1
+                else crop_height - 1,
+            ),
+        ),
         step=2,
     )
 )
 
-search_x_start_percent, search_x_end_percent = (
+search_start_percent, search_end_percent = (
     st.sidebar.slider(
-        "Horizontal boundary-search range (%)",
+        "Horizontal search range (%)",
         min_value=0,
         max_value=100,
         value=(
@@ -2154,26 +2393,66 @@ search_x_start_percent, search_x_end_percent = (
     )
 )
 
+st.sidebar.subheader(
+    "Candidate-quality limits"
+)
+
+strong_edge_threshold = (
+    st.sidebar.slider(
+        "Strong-edge score threshold",
+        min_value=0.0,
+        max_value=1.0,
+        value=0.25,
+        step=0.01,
+    )
+)
+
+minimum_mean_edge_score = (
+    st.sidebar.slider(
+        "Minimum mean edge score",
+        min_value=0.0,
+        max_value=1.0,
+        value=0.08,
+        step=0.01,
+    )
+)
+
+minimum_strong_fraction = (
+    st.sidebar.slider(
+        "Minimum strong-edge fraction",
+        min_value=0.0,
+        max_value=1.0,
+        value=0.10,
+        step=0.01,
+    )
+)
+
 
 # ============================================================
-# RUN AUTOMATIC BOUNDARY DETECTION
+# RUN AUTOMATIC DETECTION
 # ============================================================
 
 (
     frame_cleaned,
-    detected_horizontal_lines,
-    detected_vertical_lines,
-) = remove_frame_lines(
+    horizontal_line_groups,
+    vertical_line_groups,
+) = remove_bright_frame_lines(
     gray_image=crop_gray,
-    remove_horizontal=remove_horizontal_lines,
-    remove_vertical=remove_vertical_lines,
-    line_brightness_threshold=(
-        line_brightness_threshold
+    remove_horizontal=(
+        remove_horizontal_lines
     ),
-    minimum_line_fraction=(
-        minimum_line_fraction
+    remove_vertical=(
+        remove_vertical_lines
     ),
-    replacement_radius=frame_line_radius,
+    brightness_threshold=(
+        frame_brightness_threshold
+    ),
+    minimum_bright_fraction=(
+        minimum_frame_fraction
+    ),
+    replacement_margin=(
+        frame_replacement_margin
+    ),
 )
 
 processed_image = preprocess_image(
@@ -2189,20 +2468,17 @@ processed_image = preprocess_image(
     ),
 )
 
-score_image, horizontal_gradient = (
-    calculate_boundary_score(
-        processed_image=processed_image,
-        sobel_kernel_size=sobel_kernel_size,
-        vertical_smoothing_size=(
-            vertical_smoothing_size
-        ),
-        use_signed_gradient=(
-            use_signed_gradient
-        ),
-        gradient_direction=(
-            gradient_direction
-        ),
-    )
+score_image = create_boundary_score(
+    processed_image=processed_image,
+    sobel_kernel_size=(
+        sobel_kernel_size
+    ),
+    vertical_averaging=(
+        vertical_averaging
+    ),
+    transition_mode=(
+        transition_mode
+    ),
 )
 
 candidates = detect_candidate_boundaries(
@@ -2217,29 +2493,68 @@ candidates = detect_candidate_boundaries(
         maximum_horizontal_step
     ),
     suppression_radius=(
-        suppression_radius
+        candidate_separation
     ),
     x_min_fraction=(
-        search_x_start_percent
+        search_start_percent
         / 100.0
     ),
     x_max_fraction=(
-        search_x_end_percent
+        search_end_percent
         / 100.0
     ),
-    path_smoothing_window=(
+    smoothing_window=(
         path_smoothing_window
+    ),
+    minimum_mean_edge_score=(
+        minimum_mean_edge_score
+    ),
+    minimum_strong_fraction=(
+        minimum_strong_fraction
+    ),
+    strong_edge_threshold=(
+        strong_edge_threshold
     ),
 )
 
 if len(candidates) < 2:
     st.error(
         """
-        Fewer than two candidate boundaries were detected. Increase the
-        search range, decrease the smoothness penalty, reduce candidate
-        separation, or increase local contrast.
+        Fewer than two acceptable candidate boundaries were detected.
+
+        Try lowering the minimum mean edge score and minimum strong-edge
+        fraction. You can also increase local contrast, reduce candidate
+        separation, or narrow the horizontal search range to the sclera.
         """
     )
+
+    diagnostics_columns = st.columns(
+        3
+    )
+
+    with diagnostics_columns[0]:
+        st.image(
+            crop_rgb,
+            caption="Original crop",
+            use_container_width=True,
+        )
+
+    with diagnostics_columns[1]:
+        st.image(
+            processed_image,
+            caption="Processed image",
+            use_container_width=True,
+            clamp=True,
+        )
+
+    with diagnostics_columns[2]:
+        st.image(
+            create_score_heatmap(
+                score_image
+            ),
+            caption="Boundary-score heatmap",
+            use_container_width=True,
+        )
 
     st.stop()
 
@@ -2251,7 +2566,7 @@ candidate_names = [
 
 
 # ============================================================
-# SIDEBAR: SELECT BOUNDARIES
+# SELECT BOUNDARIES
 # ============================================================
 
 st.sidebar.header(
@@ -2264,7 +2579,7 @@ reference_boundary_name = (
         options=candidate_names,
         index=0,
         help=(
-            "Measurement lines will be normal, or 90°, "
+            "Distance lines will be normal, or 90°, "
             "to this boundary."
         ),
     )
@@ -2272,9 +2587,7 @@ reference_boundary_name = (
 
 default_target_index = min(
     1,
-    len(
-        candidate_names
-    ) - 1,
+    len(candidate_names) - 1,
 )
 
 target_boundary_name = (
@@ -2301,11 +2614,11 @@ target_candidate = next(
 
 
 # ============================================================
-# SIDEBAR: MEASUREMENT SETTINGS
+# MEASUREMENT SETTINGS
 # ============================================================
 
 st.sidebar.header(
-    "7. Measurement settings"
+    "7. Distance measurement"
 )
 
 measurement_spacing_rows = (
@@ -2359,7 +2672,7 @@ display_every = st.sidebar.slider(
 
 remove_outliers = (
     st.sidebar.checkbox(
-        "Remove extreme percentile values",
+        "Remove percentile extremes",
         value=False,
     )
 )
@@ -2384,13 +2697,14 @@ if remove_outliers:
             step=0.5,
         )
     )
+
 else:
     lower_percentile = 0.0
     upper_percentile = 100.0
 
 
 # ============================================================
-# CALCULATE SELECTED-BOUNDARY DISTANCE
+# CALCULATE DISTANCES
 # ============================================================
 
 if (
@@ -2401,7 +2715,7 @@ if (
 
 else:
     raw_measurements = (
-        calculate_normal_thickness(
+        calculate_normal_distances(
             reference_boundary_x=(
                 reference_candidate["x"]
             ),
@@ -2434,9 +2748,9 @@ if (
 ):
     (
         measurements,
-        lower_limit,
-        upper_limit,
-    ) = filter_measurements_by_percentile(
+        lower_outlier_limit,
+        upper_outlier_limit,
+    ) = filter_distance_outliers(
         measurements=raw_measurements,
         lower_percentile=(
             lower_percentile
@@ -2445,29 +2759,30 @@ if (
             upper_percentile
         ),
     )
-else:
-    measurements = (
-        raw_measurements.copy()
-    )
 
-    lower_limit = np.nan
-    upper_limit = np.nan
+else:
+    measurements = raw_measurements.copy()
+    lower_outlier_limit = np.nan
+    upper_outlier_limit = np.nan
 
 
 # ============================================================
-# CREATE VISUAL OUTPUTS
+# CREATE OUTPUT IMAGES
 # ============================================================
 
 candidate_overlay = create_candidate_overlay(
     rgb_image=crop_rgb,
     candidates=candidates,
-    label_font_scale=0.55,
 )
 
 selected_overlay = create_selected_overlay(
     rgb_image=crop_rgb,
-    reference_candidate=reference_candidate,
-    target_candidate=target_candidate,
+    reference_candidate=(
+        reference_candidate
+    ),
+    target_candidate=(
+        target_candidate
+    ),
     measurements=measurements,
     display_every=display_every,
 )
@@ -2478,21 +2793,19 @@ score_heatmap = create_score_heatmap(
 
 
 # ============================================================
-# CANDIDATE TABLE
+# CANDIDATE SUMMARY TABLE
 # ============================================================
 
-candidate_table_rows = []
+candidate_rows = []
 
 for candidate in candidates:
-    candidate_table_rows.append(
+    candidate_rows.append(
         {
-            "Boundary": candidate[
-                "name"
-            ],
+            "Boundary": (
+                candidate["name"]
+            ),
             "Median x position (px)": (
-                candidate[
-                    "median_x"
-                ]
+                candidate["median_x"]
             ),
             "Mean edge score": (
                 candidate[
@@ -2508,6 +2821,13 @@ for candidate in candidates:
                     "median_score"
                 ]
             ),
+            "Minimum edge score": (
+                candidate[
+                    "quality"
+                ][
+                    "minimum_score"
+                ]
+            ),
             "Strong-edge fraction": (
                 candidate[
                     "quality"
@@ -2519,13 +2839,14 @@ for candidate in candidates:
     )
 
 candidate_table = pd.DataFrame(
-    candidate_table_rows
+    candidate_rows
 )
 
 numeric_candidate_columns = [
     "Median x position (px)",
     "Mean edge score",
     "Median edge score",
+    "Minimum edge score",
     "Strong-edge fraction",
 ]
 
@@ -2537,11 +2858,11 @@ candidate_table[
 
 
 # ============================================================
-# DISPLAY TABS
+# APPLICATION TABS
 # ============================================================
 
 (
-    selection_tab,
+    boundaries_tab,
     results_tab,
     diagnostics_tab,
     data_tab,
@@ -2558,27 +2879,26 @@ candidate_table[
 
 
 # ============================================================
-# BOUNDARY SELECTION TAB
+# BOUNDARY-SELECTION TAB
 # ============================================================
 
-with selection_tab:
+with boundaries_tab:
     st.header(
         "Automatically detected boundaries"
     )
 
     st.write(
         """
-        Select the desired reference and target boundaries in the
-        sidebar. Boundaries are numbered from left to right based on
-        their median horizontal position.
+        Candidate boundaries are numbered from left to right according
+        to their median horizontal position. Select the relevant pair
+        using the sidebar.
         """
     )
 
     st.image(
         candidate_overlay,
         caption=(
-            "Automatically detected candidate boundaries. "
-            "The colors identify separate intensity-transition paths."
+            "Automatically detected candidate boundaries"
         ),
         use_container_width=True,
     )
@@ -2591,9 +2911,9 @@ with selection_tab:
 
     st.warning(
         """
-        The boundary numbers are not anatomical labels. Confirm visually
-        which detected lines correspond to the tissue limits you intend
-        to measure.
+        Boundary numbers are not anatomical labels. The application
+        detects intensity transitions. Select only boundaries that
+        visually follow the tissue interfaces you want to compare.
         """
     )
 
@@ -2609,8 +2929,8 @@ with results_tab:
 
     st.write(
         f"""
-        **Reference:** {reference_boundary_name}  
-        **Target:** {target_boundary_name}
+        **Reference boundary:** {reference_boundary_name}  
+        **Target boundary:** {target_boundary_name}
         """
     )
 
@@ -2619,16 +2939,14 @@ with results_tab:
         == target_boundary_name
     ):
         st.error(
-            """
-            Select two different boundaries.
-            """
+            "Select two different boundaries."
         )
 
     elif measurements.empty:
         st.error(
             """
-            No valid normal intersections were found between the selected
-            boundaries.
+            No valid normal intersections were found between the
+            selected boundaries.
             """
         )
 
@@ -2636,44 +2954,41 @@ with results_tab:
             """
             Try:
 
+            - switching the reference and target boundaries;
             - increasing the maximum plausible distance;
             - reducing the top or bottom exclusions;
-            - switching the reference and target boundaries;
-            - increasing boundary smoothing;
-            - choosing a more continuous target boundary.
+            - selecting two more continuous candidate boundaries.
             """
         )
 
+        st.image(
+            selected_overlay,
+            caption="Selected boundaries",
+            use_container_width=True,
+        )
+
     else:
-        mean_thickness = (
-            measurements[
-                "thickness_um"
-            ].mean()
+        mean_distance = measurements[
+            "distance_um"
+        ].mean()
+
+        standard_deviation = measurements[
+            "distance_um"
+        ].std(
+            ddof=1
         )
 
-        standard_deviation = (
-            measurements[
-                "thickness_um"
-            ].std(ddof=1)
-        )
+        median_distance = measurements[
+            "distance_um"
+        ].median()
 
-        median_thickness = (
-            measurements[
-                "thickness_um"
-            ].median()
-        )
+        minimum_distance = measurements[
+            "distance_um"
+        ].min()
 
-        minimum_thickness = (
-            measurements[
-                "thickness_um"
-            ].min()
-        )
-
-        maximum_thickness = (
-            measurements[
-                "thickness_um"
-            ].max()
-        )
+        maximum_distance = measurements[
+            "distance_um"
+        ].max()
 
         number_of_measurements = len(
             measurements
@@ -2681,15 +2996,17 @@ with results_tab:
 
         coefficient_of_variation = (
             standard_deviation
-            / mean_thickness
+            / mean_distance
             * 100.0
-            if mean_thickness != 0
+            if mean_distance != 0
             else np.nan
         )
 
-        mean_angle = measurements[
-            "normal_to_tangent_angle_deg"
-        ].mean()
+        average_normal_angle = (
+            measurements[
+                "normal_to_tangent_angle_deg"
+            ].mean()
+        )
 
         metric_columns = st.columns(
             5
@@ -2697,7 +3014,7 @@ with results_tab:
 
         metric_columns[0].metric(
             "Mean distance",
-            f"{mean_thickness:.1f} µm",
+            f"{mean_distance:.1f} µm",
         )
 
         metric_columns[1].metric(
@@ -2707,7 +3024,7 @@ with results_tab:
 
         metric_columns[2].metric(
             "Median",
-            f"{median_thickness:.1f} µm",
+            f"{median_distance:.1f} µm",
         )
 
         metric_columns[3].metric(
@@ -2718,14 +3035,14 @@ with results_tab:
         )
 
         metric_columns[4].metric(
-            "Normal angle",
-            f"{mean_angle:.1f}°",
+            "Mean normal angle",
+            f"{average_normal_angle:.1f}°",
         )
 
         st.success(
             f"""
             **Average distance:
-            {mean_thickness:.1f} ±
+            {mean_distance:.1f} ±
             {standard_deviation:.1f} µm
             (mean ± SD, n = {number_of_measurements}).**
             """
@@ -2744,30 +3061,29 @@ with results_tab:
             st.image(
                 selected_overlay,
                 caption=(
-                    "Gold = selected reference boundary; "
-                    "magenta = selected target boundary; "
-                    "blue-orange lines = normal measurements"
+                    "Gold = reference boundary; "
+                    "magenta = target boundary; "
+                    "blue-orange lines = normal distances"
                 ),
-                use_container_width=True,
-            )
-
-        with plot_column:
-            thickness_figure = (
-                create_thickness_plot(
+                use_container_width=Truemn:
+            profile_figure = (
+                create_distance_profile_plot(
                     measurements
                 )
             )
 
             st.pyplot(
-                thickness_figure
+                profile_figure
             )
 
             plt.close(
-                thickness_figure
+                profile_figure
             )
 
-        histogram_figure = create_histogram(
-            measurements
+        histogram_figure = (
+            create_distance_histogram(
+                measurements
+            )
         )
 
         st.pyplot(
@@ -2792,12 +3108,13 @@ with results_tab:
                     "Valid measurements",
                     "Mean normal-to-tangent angle",
                     "Calibration",
+                    "Measurement spacing",
                 ],
                 "Value": [
                     reference_boundary_name,
                     target_boundary_name,
                     (
-                        f"{mean_thickness:.3f} "
+                        f"{mean_distance:.3f} "
                         "µm"
                     ),
                     (
@@ -2805,15 +3122,15 @@ with results_tab:
                         "µm"
                     ),
                     (
-                        f"{median_thickness:.3f} "
+                        f"{median_distance:.3f} "
                         "µm"
                     ),
                     (
-                        f"{minimum_thickness:.3f} "
+                        f"{minimum_distance:.3f} "
                         "µm"
                     ),
                     (
-                        f"{maximum_thickness:.3f} "
+                        f"{maximum_distance:.3f} "
                         "µm"
                     ),
                     (
@@ -2824,11 +3141,15 @@ with results_tab:
                         number_of_measurements
                     ),
                     (
-                        f"{mean_angle:.3f}°"
+                        f"{average_normal_angle:.3f}°"
                     ),
                     (
                         f"{micrometres_per_pixel:.6f} "
                         "µm/pixel"
+                    ),
+                    (
+                        f"{measurement_spacing_rows} "
+                        "rows"
                     ),
                 ],
             }
@@ -2865,7 +3186,7 @@ with diagnostics_tab:
         st.image(
             frame_cleaned,
             caption=(
-                "Grayscale image after frame-line removal"
+                "Grayscale crop after bright-line removal"
             ),
             use_container_width=True,
             clamp=True,
@@ -2889,8 +3210,7 @@ with diagnostics_tab:
         st.image(
             score_heatmap,
             caption=(
-                "Boundary score heatmap: warm colors "
-                "indicate strong vertical transitions"
+                "Boundary-score heatmap"
             ),
             use_container_width=True,
         )
@@ -2898,7 +3218,7 @@ with diagnostics_tab:
     st.image(
         candidate_overlay,
         caption=(
-            "Candidate boundaries over original crop"
+            "Detected candidate boundaries"
         ),
         use_container_width=True,
     )
@@ -2908,7 +3228,7 @@ with diagnostics_tab:
     )
 
     diagnostic_metrics[0].metric(
-        "Detected candidates",
+        "Accepted candidates",
         str(
             len(
                 candidates
@@ -2917,42 +3237,57 @@ with diagnostics_tab:
     )
 
     diagnostic_metrics[1].metric(
-        "Horizontal lines identified",
+        "Horizontal line groups removed",
         str(
             len(
-                detected_horizontal_lines
+                horizontal_line_groups
             )
         ),
     )
 
     diagnostic_metrics[2].metric(
-        "Vertical lines identified",
+        "Vertical line groups removed",
         str(
             len(
-                detected_vertical_lines
+                vertical_line_groups
             )
         ),
     )
 
     st.subheader(
-        "How to improve incorrect candidates"
+        "Adjustment guide"
     )
 
     st.markdown(
         """
-        - **Boundary jumps sideways:** increase the smoothness penalty or
-          decrease maximum sideways movement.
-        - **Two candidates follow the same interface:** increase minimum
-          candidate separation.
-        - **A curved interface is missed:** decrease the smoothness
-          penalty or increase maximum sideways movement.
-        - **Only very bright interfaces are found:** increase local
-          contrast or the vertical edge averaging.
-        - **A horizontal or vertical white crosshair is detected:** make
-          frame-line removal stricter by lowering its minimum occupied
-          fraction.
-        - **Candidates occur in irrelevant right-hand structures:** reduce
-          the horizontal boundary-search range.
+        **Detected lines jump sideways**
+
+        Increase **Boundary smoothness penalty**, reduce **Maximum
+        sideways movement per row**, or increase **Final boundary
+        smoothing**.
+
+        **Two candidates follow the same image edge**
+
+        Increase **Minimum candidate separation**.
+
+        **A genuine curved edge is missed**
+
+        Reduce **Boundary smoothness penalty** or increase **Maximum
+        sideways movement per row**.
+
+        **Weak but visible tissue interfaces are excluded**
+
+        Lower **Minimum mean edge score** and **Minimum strong-edge
+        fraction**.
+
+        **Irrelevant structures on the right are detected**
+
+        Reduce the upper end of **Horizontal search range**.
+
+        **Only one transition direction is relevant**
+
+        Change **Brightness-transition direction** from
+        “Both directions” to “Dark to bright” or “Bright to dark.”
         """
     )
 
@@ -2963,12 +3298,12 @@ with diagnostics_tab:
 
 with data_tab:
     st.header(
-        "Export results"
+        "Export measurements"
     )
 
     if measurements.empty:
         st.info(
-            "No valid measurements are available for export."
+            "No measurements are available for export."
         )
 
     else:
@@ -2984,8 +3319,8 @@ with data_tab:
             "normal_x",
             "normal_y",
             "normal_to_tangent_angle_deg",
-            "thickness_px",
-            "thickness_um",
+            "distance_px",
+            "distance_um",
         ]
 
         display_measurements[
@@ -3000,7 +3335,7 @@ with data_tab:
             hide_index=True,
         )
 
-        measurements_csv = (
+        measurement_csv = (
             display_measurements
             .to_csv(
                 index=False
@@ -3012,7 +3347,7 @@ with data_tab:
 
         st.download_button(
             label="Download measurements CSV",
-            data=measurements_csv,
+            data=measurement_csv,
             file_name=(
                 "sclera_boundary_distances.csv"
             ),
@@ -3038,37 +3373,29 @@ with data_tab:
             mime="text/csv",
         )
 
-        selected_overlay_png = (
-            array_to_png_bytes(
-                selected_overlay
-            )
-        )
-
         st.download_button(
             label="Download selected-boundary overlay",
-            data=selected_overlay_png,
+            data=image_to_png_bytes(
+                selected_overlay
+            ),
             file_name=(
                 "sclera_selected_boundaries.png"
             ),
             mime="image/png",
         )
 
-        candidate_overlay_png = (
-            array_to_png_bytes(
-                candidate_overlay
-            )
-        )
-
         st.download_button(
             label="Download all candidate boundaries",
-            data=candidate_overlay_png,
+            data=image_to_png_bytes(
+                candidate_overlay
+            ),
             file_name=(
                 "sclera_candidate_boundaries.png"
             ),
             mime="image/png",
         )
 
-        boundary_export = pd.DataFrame(
+        boundary_coordinates = pd.DataFrame(
             {
                 "y_px": np.arange(
                     crop_height
@@ -3077,7 +3404,7 @@ with data_tab:
         )
 
         for candidate in candidates:
-            boundary_export[
+            column_name = (
                 candidate["name"]
                 .lower()
                 .replace(
@@ -3085,12 +3412,16 @@ with data_tab:
                     "_",
                 )
                 + "_x_px"
+            )
+
+            boundary_coordinates[
+                column_name
             ] = candidate[
                 "x"
             ]
 
         boundary_csv = (
-            boundary_export
+            boundary_coordinates
             .to_csv(
                 index=False
             )
@@ -3100,7 +3431,7 @@ with data_tab:
         )
 
         st.download_button(
-            label="Download candidate boundary coordinates",
+            label="Download candidate coordinates CSV",
             data=boundary_csv,
             file_name=(
                 "sclera_candidate_boundary_coordinates.csv"
@@ -3112,7 +3443,8 @@ with data_tab:
             st.caption(
                 f"""
                 Percentile filtering retained distances from
-                {lower_limit:.2f} to {upper_limit:.2f} µm.
+                {lower_outlier_limit:.2f} to
+                {upper_outlier_limit:.2f} µm.
                 """
             )
 
@@ -3123,49 +3455,30 @@ with data_tab:
 
 with method_tab:
     st.header(
-        "Automatic boundary-detection method"
+        "Measurement method"
     )
 
     st.markdown(
         """
-        ### 1. Preprocessing
+        ### Automatic boundary detection
 
-        The selected image crop is converted to grayscale. Bright
-        horizontal and vertical frame lines can be detected and replaced
-        using neighboring image intensities. Gaussian filtering reduces
-        pixel noise, and CLAHE improves local contrast.
+        1. The selected crop is converted to grayscale.
+        2. Bright horizontal and vertical frame lines can be replaced
+           using neighboring image intensities.
+        3. Gaussian filtering reduces pixel noise.
+        4. CLAHE improves local contrast.
+        5. A horizontal Sobel derivative identifies approximately
+           vertical intensity transitions.
+        6. Dynamic programming traces continuous high-gradient paths.
+        7. The detected paths are smoothed as one-dimensional
+           \(x(y)\) signals.
+        8. Candidate paths are numbered from left to right.
 
-        ### 2. Boundary score
+        ### Distance measurement
 
-        A horizontal Sobel derivative detects intensity changes from left
-        to right. This emphasizes approximately vertical tissue
-        interfaces.
-
-        ### 3. Continuous candidate paths
-
-        Dynamic programming finds a high-gradient path from the top to
-        the bottom of the image. The path receives:
-
-        - a reward for following strong intensity transitions;
-        - a penalty for horizontal movement between neighboring rows.
-
-        After each path is detected, its surrounding area is suppressed,
-        allowing the algorithm to identify additional boundaries.
-
-        ### 4. User selection
-
-        Detected lines are numbered from left to right. The user selects:
-
-        - the reference boundary;
-        - the target boundary.
-
-        The boundary numbers are deliberately not assigned anatomical
-        names automatically.
-
-        ### 5. Normal-distance measurement
-
-        The local tangent of the selected reference boundary is estimated.
-        The normal vector is calculated as:
+        After selecting two candidate boundaries, one boundary acts as
+        the reference. The application calculates the local tangent and
+        then its perpendicular normal:
         """
     )
 
@@ -3179,15 +3492,14 @@ with method_tab:
 
     st.write(
         """
-        The normal line is extended until it intersects the selected
-        target boundary. The distance between the reference point and the
-        intersection is reported as the local thickness.
+        The normal is extended to its closest intersection with the
+        selected target boundary. The local distance is:
         """
     )
 
     st.latex(
         r"""
-        T(s)=
+        D(s)=
         \left\|
         \mathbf{q}(s)-\mathbf{r}(s)
         \right\|
@@ -3195,31 +3507,28 @@ with method_tab:
     )
 
     st.subheader(
-        "Current assumptions and limitations"
+        "Interpretation"
     )
 
     st.markdown(
         """
-        - Candidate boundaries should be approximately vertical and
-          extend over most of the selected crop height.
-        - Crop one profile panel before detection.
-        - Strong disconnected internal structures can also produce
-          candidate boundaries.
-        - The algorithm detects image transitions, not anatomical tissue
-          identities.
-        - The result must be visually validated using the candidate and
-          selected-boundary overlays.
-        - If the tissue profile is primarily horizontal, rotate the image
-          by 90° before analysis.
-        - The calibration must come from the original image or microscope
-          metadata.
+        - The normal is exactly 90° to the **reference boundary's local
+          tangent**.
+        - The measuring line is not necessarily 90° to the target
+          boundary.
+        - Detected candidates are intensity-transition lines, not
+          automatically named anatomical layers.
+        - Candidate boundaries should be visually validated before
+          accepting the calculated mean.
+        - This implementation assumes boundaries are approximately
+          vertical across the selected crop.
         """
     )
 
     st.warning(
         """
-        The default value of 95 pixels for a 300 µm scale bar is only a
-        placeholder. Measure the scale bar accurately in the original
-        image before interpreting the result in micrometres.
+        The default 300 µm / 95 pixel calibration is a placeholder.
+        Measure the scale bar in the original image or enter the verified
+        microscope calibration before interpreting results in µm.
         """
     )
