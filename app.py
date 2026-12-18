@@ -39,8 +39,12 @@ def clean_artifacts(panel):
     lines = cv2.HoughLinesP(edges, 1, np.pi / 180, threshold=65,
                             minLineLength=max(55, int(min(h, w) * .20)), maxLineGap=28)
     if lines is not None:
-        for line in lines[:, 0]:
-            x1, y1, x2, y2 = map(int, line)
+
+    # Normalize OpenCV output to one row per line.
+    lines = np.asarray(lines).reshape(-1, 4)
+
+    for line in lines:
+        x1, y1, x2, y2 = map(int, line)
             dx, dy = abs(x2-x1), abs(y2-y1)
             # A straight guideline must be near-horizontal or near-vertical.
             if dx > .24*w and dy <= 3:
