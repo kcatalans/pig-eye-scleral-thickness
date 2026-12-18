@@ -9,17 +9,16 @@ from scipy.ndimage import gaussian_filter1d, median_filter
 from scipy.interpolate import PchipInterpolator
 
 
+# ============================================================
+# PAGE CONFIGURATION
+# ============================================================
+
 st.set_page_config(
     page_title="Sclera thickness",
     layout="wide"
 )
 
 st.title("Sclera thickness analysis")
-
-st.caption(
-    "Upload a montage, inspect artifact removal, "
-    "select two boundaries, and measure their separation."
-)
 
 
 # ============================================================
@@ -32,76 +31,67 @@ def load_image(file):
 
     image = ImageOps.exif_transpose(image)
 
-    return np.array(
+    return np.asarray(
         image.convert("RGB")
     )
 
 
 # ============================================================
-# AUTOMATIC PANEL CROPPING
+# AUTOMATIC UPPER-LEFT PANEL CROPPING
 # ============================================================
 
 def crop_panel(rgb):
 
     h, w = rgb.shape[:2]
 
+    if h < 750 or w < 750:
+        return rgb.copy()
+
     gray = cv2.cvtColor(
         rgb,
         cv2.COLOR_RGB2GRAY
     )
 
-    # Small images are treated as already cropped.
+    def separator(profile):
 
-    if w < 750 or h < 750:
+        n = len(profile)
 
-        return rgb.copy(), False
+        a = int(n * 0.52)
+        b = int(n * 0.70)
 
-    # Find dark montage separators.
-
-    def cut(profile, lo, hi, fallback):
-
-        a = int(len(profile) * lo)
-        b = int(len(profile) * hi)
-
-        sm = gaussian_filter1d(
+        smooth = gaussian_filter1d(
             profile.astype(float),
             2
         )
 
         pos = a + int(
-            np.argmin(sm[a:b])
+            np.argmin(smooth[a:b])
         )
 
-        if sm[pos] < 0.42 * np.median(sm):
-
+        if smooth[pos] < 0.42 * np.median(smooth):
             return pos
 
-        return int(
-            len(profile) * fallback
-        )
+        return int(n * 0.62)
 
-    x = cut(
-        gray.mean(axis=0),
-        0.52,
-        0.70,
-        0.62
+    crop_y = separator(
+        gray.mean(axis=1)
     )
 
-    y = cut(
-        gray.mean(axis=1),
-        0.52,
-        0.70,
-        0.62
+    crop_x = separator(
+        gray.mean(axis=0)
     )
 
-    return rgb[:y, :x].copy(), True
+    return rgb[
+        :crop_y,
+        :crop_x
+    ].copy()
 
 
 # ============================================================
 # REMOVE GUIDELINES AND FRAME
 # ============================================================
 
-def artifact_mask(panel):
+def clean_artifacts(panel):
 
     gray = cv2.cvtColor(
         panel,
@@ -110,115 +100,91 @@ def artifact_mask(panel):
 
     h, w = gray.shape
 
+    bright = (
+        gray > 185
+    ).astype(np.uint8)
+
     mask = np.zeros(
         (h, w),
         np.uint8
     )
 
-    # Identify bright pixels.
+    # Detect long horizontal and vertical lines.
 
-    bright = (
-        gray > 185
-    ).astype(np.uint8)
-
-    # Long horizontal structures.
-
-    horizontal_kernel = (
-        cv2.getStructuringElement(
+    orientations = [
+        (
             cv2.MORPH_RECT,
-            (
-                max(60, int(w * 0.45)),
-                1
-            )
-        )
-    )
-
-    # Long vertical structures.
-
-    vertical_kernel = (
-        cv2.getStructuringElement(
+            (max(60, int(w * 0.45)), 1),
+            "horizontal"
+        ),
+        (
             cv2.MORPH_RECT,
-            (
-                1,
-                max(60, int(h * 0.65))
-            )
+            (1, max(60, int(h * 0.65))),
+            "vertical"
         )
-    )
+    ]
 
-    horizontal = cv2.morphologyEx(
-        bright,
-        cv2.MORPH_OPEN,
-        horizontal_kernel
-    )
+    for shape, size, orientation in orientations:
 
-    vertical = cv2.morphologyEx(
-        bright,
-        cv2.MORPH_OPEN,
-        vertical_kernel
-    )
+        kernel = cv2.getStructuringElement(
+            shape,
+            size
+        )
 
-    # Only accept long, narrow structures.
-    # This helps protect bright tissue regions.
+        opened = cv2.morphologyEx(
+            bright,
+            cv2.MORPH_OPEN,
+            kernel
+        )
 
-    for binary, orientation in [
-        (horizontal, "h"),
-        (vertical, "v")
-    \]:
-
-        count, labels, stats, _ = (
+        n, labels, stats, _ = (
             cv2.connectedComponentsWithStats(
-                binary,
+                opened,
                 8
             )
         )
 
-        for i in range(1, count):
+        for i in range(1, n):
 
-            x, y, cw, ch, area = stats[i]
+            _, _, cw, ch, _ = stats[i]
 
-            if orientation == "h":
+            is_horizontal = (
+                orientation == "horizontal"
+                and cw >= w * 0.45
+                and ch <= 7
+            )
 
-                if (
-                    cw >= w * 0.45
-                    and ch <= 7
-                ):
+            is_vertical = (
+                orientation == "vertical"
+                and ch >= h * 0.65
+                and cw <= 7
+            )
 
-                    mask[labels == i] = 255
+            if is_horizontal or is_vertical:
+                mask[labels == i] = 255
 
-            if orientation == "v":
-
-                if (
-                    ch >= h * 0.65
-                    and cw <= 7
-                ):
-
-                    mask[labels == i] = 255
-
-    # Remove the outer frame region.
+    # Remove the outer frame.
 
     edge = max(
         3,
         int(min(h, w) * 0.009)
     )
 
-    mask[:edge, :] = 255
-    mask[-edge:, :] = 255
+    mask[:edge] = 255
+    mask[-edge:] = 255
 
     mask[:, :edge] = 255
     mask[:, -edge:] = 255
 
-    # Expand mask slightly.
+    # Expand the removal mask slightly.
 
     mask = cv2.dilate(
         mask,
-        np.ones(
-            (3, 3),
-            np.uint8
-        ),
+        np.ones((3, 3), np.uint8),
         iterations=1
     )
 
-    # Reconstruct removed regions.
+    # Reconstruct the removed regions.
 
     cleaned = cv2.inpaint(
         panel,
@@ -231,10 +197,10 @@ def artifact_mask(panel):
 
 
 # ============================================================
-# IMAGE PREPROCESSING
+# IMAGE GRADIENT
 # ============================================================
 
-def strength_map(clean):
+def gradient_score(clean):
 
     gray = cv2.cvtColor(
         clean,
@@ -254,8 +220,6 @@ def strength_map(clean):
         1.7
     )
 
-    # Horizontal gradient for vertical boundaries.
-
     grad = np.abs(
         cv2.Sobel(
             smooth,
@@ -273,12 +237,7 @@ def strength_map(clean):
     )
 
     scale = max(
-        float(
-            np.percentile(
-                grad,
-                99
-            )
-        ),
+        float(np.percentile(grad, 99)),
         1e-6
     )
 
@@ -290,13 +249,13 @@ def strength_map(clean):
 
 
 # ============================================================
-# CONTINUITY-CONSTRAINED BOUNDARY TRACKING
+# CONTINUITY-CONSTRAINED BOUNDARY TRACING
 # ============================================================
 
-def track(
+def trace(
     score,
     step=5,
-    jump_cost=0.12
+    penalty=0.12
 ):
 
     h, w = score.shape
@@ -328,34 +287,34 @@ def track(
             np.int8
         )
 
-        for off in range(
+        for offset in range(
             -step,
             step + 1
         ):
 
-            source = xs - off
+            source = xs - offset
 
             valid = (
                 (source >= 0)
                 & (source < w)
             )
 
-            cand = np.full(
+            candidate = np.full(
                 w,
                 -1e10,
                 np.float32
             )
 
-            cand[valid] = (
+            candidate[valid] = (
                 dp[y - 1, source[valid]]
-                - jump_cost * abs(off) ** 1.5
+                - penalty * abs(offset) ** 1.5
             )
 
-            improve = cand > best
+            improve = candidate > best
 
-            best[improve] = cand[improve]
+            best[improve] = candidate[improve]
 
-            best_offset[improve] = off
+            best_offset[improve] = offset
 
         dp[y] = score[y] + best
 
@@ -378,17 +337,14 @@ def track(
 
         path[y - 1] = (
             path[y]
-            - back[
-                y,
-                int(path[y])
-            ]
+            - back[y, int(path[y])]
         )
 
     return path
 
 
 # ============================================================
-# BOUNDARY RECONSTRUCTION
+# RECONSTRUCT INTERRUPTED BOUNDARIES
 # ============================================================
 
 def reconstruct(
@@ -412,24 +368,15 @@ def reconstruct(
         xi
     ]
 
-    # Require sufficient image-gradient support.
-
     threshold = max(
         0.17,
-        float(
-            np.percentile(
-                signal,
-                55
-            )
-        ) * 0.65
+        float(np.percentile(signal, 55)) * 0.65
     )
 
     supported = (
         (signal >= threshold)
         & (artifact[rows, xi] == 0)
     )
-
-    # Remove isolated detections.
 
     supported = (
         median_filter(
@@ -438,7 +385,7 @@ def reconstruct(
         ) > 0
     )
 
-    # Require continuous detected sections.
+    # Remove short, isolated detections.
 
     changes = np.diff(
         np.r_[
@@ -456,29 +403,26 @@ def reconstruct(
         changes == -1
     )
 
-    for a, b in zip(starts, ends):
+    for start, end in zip(starts, ends):
 
-        if b - a < 7:
-
-            supported[a:b] = False
+        if end - start < 7:
+            supported[start:end] = False
 
     anchors = np.flatnonzero(
         supported
     )
 
     if len(anchors) < 12:
-
         return None
 
-    # Only interpolate between supported sections.
-    # Do not extrapolate outside the detected region.
+    # Interpolate only between supported regions.
 
     valid = (
         (rows >= anchors[0])
         & (rows <= anchors[-1])
     )
 
-    result = np.full(
+    x = np.full(
         h,
         np.nan
     )
@@ -488,25 +432,19 @@ def reconstruct(
         path[anchors]
     )
 
-    result[valid] = interpolator(
+    x[valid] = interpolator(
         rows[valid]
     )
 
-    result[valid] = gaussian_filter1d(
-        result[valid],
+    x[valid] = gaussian_filter1d(
+        x[valid],
         2
     )
 
     return {
-        "x": result,
+        "x": x,
         "supported": supported,
-        "valid": valid,
-        "confidence": float(
-            np.mean(signal[supported])
-        ),
-        "coverage": float(
-            supported.mean()
-        )
+        "valid": valid
     }
 
 
@@ -514,7 +452,7 @@ def reconstruct(
 # DETECT MULTIPLE BOUNDARIES
 # ============================================================
 
-def candidates(
+def detect(
     score,
     artifact,
     maximum=7
@@ -536,7 +474,7 @@ def candidates(
 
     for _ in range(maximum * 3):
 
-        path = track(working)
+        path = trace(working)
 
         item = reconstruct(
             path,
@@ -565,17 +503,13 @@ def candidates(
                     )
 
                     if distance < 16:
-
                         duplicate = True
-
                         break
 
             if not duplicate:
-
                 found.append(item)
 
-        # Suppress the current path before
-        # searching for another candidate.
+        # Suppress the detected path.
 
         for y, x in enumerate(
             path.astype(int)
@@ -597,10 +531,7 @@ def candidates(
             ] = 0
 
         if len(found) >= maximum:
-
             break
-
-    # Sort from left to right.
 
     found.sort(
         key=lambda b: np.nanmedian(
@@ -608,12 +539,9 @@ def candidates(
         )
     )
 
-    for i, b in enumerate(
-        found,
-        1
-    ):
+    for i, item in enumerate(found, 1):
 
-        b["name"] = (
+        item["name"] = (
             f"Boundary {i}"
         )
 
@@ -621,73 +549,12 @@ def candidates(
 
 
 # ============================================================
-# DRAW BOUNDARY SEGMENTS
-# ============================================================
-
-def add_segments(
-    fig,
-    b,
-    mask,
-    color,
-    dashed,
-    width
-):
-
-    active = (
-        mask
-        & b["valid"]
-        & np.isfinite(b["x"])
-    )
-
-    changes = np.diff(
-        np.r_[
-            False,
-            active,
-            False
-        ].astype(int)
-    )
-
-    starts = np.flatnonzero(
-        changes == 1
-    )
-
-    ends = np.flatnonzero(
-        changes == -1
-    )
-
-    for a, e in zip(starts, ends):
-
-        if e - a < 2:
-
-            continue
-
-        fig.add_trace(
-            go.Scatter(
-                x=b["x"][a:e],
-                y=np.arange(a, e),
-                mode="lines",
-                line=dict(
-                    color=color,
-                    width=width,
-                    dash=(
-                        "dash"
-                        if dashed
-                        else "solid"
-                    )
-                ),
-                hoverinfo="skip",
-                showlegend=False
-            )
-        )
-
-
-# ============================================================
-# BOUNDARY VISUALIZATION
+# DISPLAY DETECTED BOUNDARIES
 # ============================================================
 
 def plot_boundaries(
     clean,
-    found,
+    boundaries,
     chosen
 ):
 
@@ -697,7 +564,7 @@ def plot_boundaries(
         go.Image(z=clean)
     )
 
-    palette = [
+    colors = [
         "#00D8FF",
         "#FFE000",
         "#00EA73",
@@ -707,11 +574,9 @@ def plot_boundaries(
         "#FFFFFF"
     ]
 
-    for i, b in enumerate(found):
+    for i, b in enumerate(boundaries):
 
-        color = palette[
-            i % len(palette)
-        ]
+        color = colors[i % len(colors)]
 
         width = (
             4
@@ -719,27 +584,51 @@ def plot_boundaries(
             else 2
         )
 
-        # Solid sections.
+        for supported, dash in [
+            (True, "solid"),
+            (False, "dash")
+        \]:
 
-        add_segments(
-            fig,
-            b,
-            b["supported"],
-            color,
-            False,
-            width
-        )
+            active = (
+                b["valid"]
+                & np.isfinite(b["x"])
+                & (b["supported"] == supported)
+            )
 
-        # Dashed reconstructed sections.
+            changes = np.diff(
+                np.r_[
+                    False,
+                    active,
+                    False
+                ].astype(int)
+            )
 
-        add_segments(
-            fig,
-            b,
-            ~b["supported"],
-            color,
-            True,
-            width
-        )
+            starts = np.flatnonzero(
+                changes == 1
+            )
+
+            ends = np.flatnonzero(
+                changes == -1
+            )
+
+            for start, end in zip(starts, ends):
+
+                if end - start >= 2:
+
+                    fig.add_trace(
+                        go.Scatter(
+                            x=b["x"][start:end],
+                            y=np.arange(start, end),
+                            mode="lines",
+                            line=dict(
+                                color=color,
+                                width=width,
+                                dash=dash
+                            ),
+                            showlegend=False,
+                            hoverinfo="skip"
+                        )
+                    )
 
         valid_rows = np.flatnonzero(
             b["valid"]
@@ -768,19 +657,19 @@ def plot_boundaries(
                 )
             )
 
-    # Correct Plotly margin properties.
+    # Correct Plotly margin syntax.
 
     fig.update_layout(
+        title=(
+            "Solid: image-supported | "
+            "Dashed: interpolated"
+        ),
         height=680,
         margin=dict(
             l=5,
             r=5,
             t=30,
             b=5
-        ),
-        title=(
-            "Solid: image-supported | "
-            "Dashed: interpolated"
         )
     )
 
@@ -816,7 +705,6 @@ file = st.file_uploader(
 )
 
 if file is None:
-
     st.stop()
 
 
@@ -824,31 +712,21 @@ try:
 
     original = load_image(file)
 
-    panel, was_cropped = crop_panel(
-        original
-    )
+    panel = crop_panel(original)
 
-    # Remove guidelines and frame first.
+    clean, mask = clean_artifacts(panel)
 
-    clean, mask = artifact_mask(
-        panel
-    )
+    score = gradient_score(clean)
 
-    # Only then detect boundaries.
-
-    score = strength_map(
-        clean
-    )
-
-    found = candidates(
+    boundaries = detect(
         score,
         mask
     )
 
-except Exception as error:
+except Exception as exc:
 
     st.error(
-        f"Image processing failed: {error}"
+        f"Image processing failed: {exc}"
     )
 
     st.stop()
@@ -859,7 +737,7 @@ except Exception as error:
 # ============================================================
 
 with st.expander(
-    "Check automatic removal of guidelines and frame",
+    "Check removal of guidelines and frame",
     expanded=True
 ):
 
@@ -869,7 +747,7 @@ with st.expander(
 
         st.image(
             panel,
-            caption="Original upper-left panel",
+            caption="Original panel",
             use_container_width=True
         )
 
@@ -877,7 +755,7 @@ with st.expander(
 
         st.image(
             clean,
-            caption="Cleaned before detection",
+            caption="Cleaned panel",
             use_container_width=True
         )
 
@@ -885,40 +763,30 @@ with st.expander(
 
         st.image(
             mask,
-            caption=(
-                "White pixels were removed "
-                "and inpainted"
-            ),
+            caption="Removal mask (white = removed)",
             use_container_width=True
         )
 
-    st.caption(
-        "Check that the mask includes guide lines "
-        "but does not remove real tissue boundaries."
-    )
-
 
 # ============================================================
-# SELECT BOUNDARIES
+# BOUNDARY SELECTION
 # ============================================================
 
-if len(found) < 2:
+if len(boundaries) < 2:
 
     st.warning(
-        "Fewer than two credible boundary candidates "
-        "were found. Check the cleanup preview."
+        "Fewer than two candidate boundaries were found."
     )
 
     st.stop()
 
 
-c1, c2 = st.columns(2)
-
 options = [
     b["name"]
-    for b in found
+    for b in boundaries
 ]
 
+c1, c2 = st.columns(2)
 
 with c1:
 
@@ -927,7 +795,6 @@ with c1:
         options,
         index=0
     )
-
 
 with c2:
 
@@ -941,7 +808,7 @@ with c2:
 st.plotly_chart(
     plot_boundaries(
         clean,
-        found,
+        boundaries,
         {a_name, b_name}
     ),
     use_container_width=True
@@ -957,11 +824,11 @@ if a_name == b_name:
     st.stop()
 
 
-a = found[
+a = boundaries[
     options.index(a_name)
 ]
 
-b = found[
+b = boundaries[
     options.index(b_name)
 ]
 
@@ -970,18 +837,15 @@ b = found[
 # VALID MEASUREMENT REGION
 # ============================================================
 
-valid = (
-    a["valid"]
-    & b["valid"]
-    & np.isfinite(a["x"])
-    & np.isfinite(b["x"])
-)
-
 separation = (
     b["x"] - a["x"]
 )
 
-# Exclude crossings and near-zero separation.
+valid = (
+    a["valid"]
+    & b["valid"]
+    & np.isfinite(separation)
+)
 
 if options.index(a_name) < options.index(b_name):
 
@@ -1002,9 +866,8 @@ supported = (
 if valid.sum() < 10:
 
     st.warning(
-        "These boundaries do not have a usable "
-        "common region, or they cross. "
-        "Try another pair."
+        "No reliable common region, or the "
+        "selected boundaries cross."
     )
 
     st.stop()
@@ -1014,31 +877,25 @@ if valid.sum() < 10:
 # CALIBRATION
 # ============================================================
 
-st.subheader("Calibration")
-
-st.caption(
-    "Enter µm per pixel from the 300 µm scale bar. "
-    "Leave at zero for pixels."
-)
-
-cal = st.number_input(
-    "µm per pixel",
+calibration = st.number_input(
+    "Calibration (µm/pixel; 0 = pixels)",
     min_value=0.0,
     value=0.0,
     step=0.1,
     format="%.4f"
 )
 
+unit = (
+    "µm"
+    if calibration > 0
+    else "pixels"
+)
 
-if cal > 0:
-
-    unit = "µm"
-    scale = cal
-
-else:
-
-    unit = "pixels"
-    scale = 1.0
+scale = (
+    calibration
+    if calibration > 0
+    else 1.0
+)
 
 
 # ============================================================
@@ -1050,21 +907,17 @@ rows = np.flatnonzero(
 )
 
 values = (
-    np.abs(
-        separation[valid]
-    )
+    np.abs(separation[valid])
     * scale
 )
 
 measured = (
-    np.abs(
-        separation[supported]
-    )
+    np.abs(separation[supported])
     * scale
 )
 
 
-frame = pd.DataFrame(
+results = pd.DataFrame(
     {
         "row_pixel": rows,
 
@@ -1076,7 +929,9 @@ frame = pd.DataFrame(
             b["x"][valid]
         ),
 
-        "thickness_" + unit: values,
+        "thickness": values,
+
+        "unit": unit,
 
         "both_image_supported": (
             supported[valid]
@@ -1089,10 +944,9 @@ frame = pd.DataFrame(
 # STATISTICS
 # ============================================================
 
-def fmt(values):
+def describe(values):
 
     if len(values) == 0:
-
         return "Not available"
 
     if len(values) > 1:
@@ -1103,7 +957,6 @@ def fmt(values):
         )
 
     else:
-
         sd = 0.0
 
     return (
@@ -1116,26 +969,21 @@ def fmt(values):
 # RESULTS
 # ============================================================
 
-st.subheader("Thickness results")
-
 c1, c2, c3 = st.columns(3)
-
 
 with c1:
 
     st.metric(
         "Full reconstructed mean ± SD",
-        fmt(values)
+        describe(values)
     )
-
 
 with c2:
 
     st.metric(
         "Image-supported mean ± SD",
-        fmt(measured)
+        describe(measured)
     )
-
 
 with c3:
 
@@ -1148,12 +996,12 @@ with c3:
     )
 
     st.metric(
-        "Interpolated measurement positions",
+        "Positions involving interpolation",
         f"{interpolated_percentage:.1f}%"
     )
 
 
-# ============================================================
+# ===========================================================
 # THICKNESS PROFILE
 # ============================================================
 
@@ -1169,21 +1017,15 @@ fig.add_trace(
 )
 
 fig.add_hline(
-    y=float(
-        np.mean(values)
-    ),
+    y=float(np.mean(values)),
     line_dash="dash",
     line_color="red"
 )
 
 fig.update_layout(
     title="Thickness profile",
-    xaxis_title=(
-        "Vertical position (pixels)"
-    ),
-    yaxis_title=(
-        f"Thickness ({unit})"
-    ),
+    xaxis_title="Vertical position (pixels)",
+    yaxis_title=f"Thickness ({unit})",
     height=380,
     margin=dict(
         l=40,
@@ -1200,21 +1042,19 @@ st.plotly_chart(
 
 
 # ============================================================
-# DOWNLOAD RESULTS
+# DOWNLOAD
 # ============================================================
 
 st.download_button(
     "Download thickness CSV",
-    frame.to_csv(
-        index=False
-    ).encode("utf-8"),
+    results.to_csv(index=False).encode("utf-8"),
     file_name="sclera_thickness.csv",
     mime="text/csv"
 )
 
 
 st.caption(
-    "Research prototype: the reconstruction is "
-    "an estimate. Check boundary identity and "
-    "the artifact mask before using thickness results."
+    "Check the artifact mask and boundary identities "
+    "before interpreting thickness values. "
+    "Interpolated portions are estimates."
 )
