@@ -4,16 +4,15 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 from PIL import Image, ImageOps
-from scipy.interpolate import PchipInterpolator
 from scipy.ndimage import gaussian_filter1d, median_filter
-from scipy.signal import find_peaks
+from scipy.interpolate import PchipInterpolator
 
-st.set_page_config(page_title="Sclera thickness", layout="wide")
-st.title("Sclera thickness analysis")
+st.set_page_config(page_title='Sclera thickness', layout='wide')
+st.title('Sclera thickness analysis')
 
 
 def load_image(upload):
-    return np.asarray(ImageOps.exif_transpose(Image.open(upload)).convert("RGB"))
+    return np.asarray(ImageOps.exif_transpose(Image.open(upload)).convert('RGB'))
 
 
 def crop_panel(rgb):
@@ -38,9 +37,8 @@ def clean_artifacts(panel):
     lines = cv2.HoughLinesP(edges, 1, np.pi / 180, threshold=65,
                             minLineLength=max(55, int(min(h, w) * .20)), maxLineGap=28)
     if lines is not None:
-        # Handle (N, 1, 4), (N, 4), and a single line uniformly.
         for x1, y1, x2, y2 in np.asarray(lines).reshape(-1, 4):
-            x1, y1, x2, y2 = int(x1), int(y1), int(x2), int(y2)
+            x1, y1, x2, y2 = map(int, (x1, y1, x2, y2))
             dx, dy = abs(x2 - x1), abs(y2 - y1)
             if dx > .24 * w and dy <= 3:
                 yy = int(round((y1 + y2) / 2))
@@ -56,7 +54,6 @@ def clean_artifacts(panel):
                     contrast = gray[yy, xx].astype(float) - .5 * (gray[yy, xx - 3].astype(float) + gray[yy, xx + 3].astype(float))
                     if np.percentile(contrast, 60) > 18:
                         cv2.line(mask, (xx, 0), (xx, h - 1), 255, 3)
-    # Detect thin bright full-length lines missed by Hough.
     for axis in (0, 1):
         profile = gray.astype(float).mean(axis=axis)
         baseline = median_filter(profile, size=17)
@@ -143,14 +140,12 @@ def reconstruct(path, score, artifact):
         return None
     valid = (rows >= anchors[0]) & (rows <= anchors[-1])
     x = np.full(h, np.nan)
-    fitted = PchipInterpolator(anchors, path[anchors])(rows)
-    fitted = gaussian_filter1d(fitted, 2)
-    x[valid] = fitted[valid]
-    return {"x": x, "valid": valid, "supported": supported, "path": path}
+    x[valid] = PchipInterpolator(anchors, path[anchors])(rows[valid])
+    x[valid] = gaussian_filter1d(x[valid], 2)
+    return {'x': x, 'valid': valid, 'supported': supported, 'path': path}
 
 
 def detect_non_crossing(score, artifact, maximum=7, spacing=8):
-    # Restore the previously successful left-to-right fenced tracker.
     h, w = score.shape
     found = []
     fence = np.full(h, -spacing - 1, dtype=float)
@@ -177,23 +172,97 @@ def detect_non_crossing(score, artifact, maximum=7, spacing=8):
     return found
 
 
+def detect_sensitive_segments(clean, artifact, primary, maximum=18):
+    """Independent detector: finds only local segments and never edits main lines."""
+    gray = cv2.cvtColor(clean, cv2.COLOR_RGB2GRAY)
+    h, w = gray.shape
+    clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(gray)
+    enhanced = cv2.GaussianBlur(clahe, (0, 0), 1.1)
+    edges = cv2.Canny(enhanced, 18, 55, L2gradient=True)
+    edges[cv2.dilate(artifact, np.ones((7, 7), np.uint8)) > 0] = 0
+    edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, np.ones((5, 1), np.uint8))
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(edges, 8)
+    candidates = []
+    for label in range(1, count):
+        left, top, width, height, area = [int(v) for v in stats[label]]
+        if height < max(28, int(h * .055)) or area < 24:
+            continue
+        if width > max(26, int(height * .32)):
+            continue
+        ys, xs = np.where(labels[top:top + height, left:left + width] == label)
+        ys = ys + top
+        xs = xs + left
+        if len(ys) < 24:
+            continue
+        y_unique = np.unique(ys)
+        if len(y_unique) < 22:
+            continue
+        med_x = np.array([np.median(xs[ys == y]) for y in y_unique])
+        if np.max(np.abs(np.diff(med_x))) > 9:
+            continue
+        x = np.full(h, np.nan)
+        supported = np.zeros(h, dtype=bool)
+        x[y_unique] = med_x
+        supported[y_unique] = True
+        for ya, yb in zip(y_unique[:-1], y_unique[1:]):
+            if 1 < yb - ya <= 4:
+                x[ya + 1:yb] = np.linspace(x[ya], x[yb], yb - ya + 1)[1:-1]
+        valid = np.isfinite(x)
+        if valid.sum() < 22:
+            continue
+        duplicate = False
+        for old in primary:
+            overlap = valid & old['valid'] & np.isfinite(old['x'])
+            if overlap.sum() >= min(20, int(valid.sum() * .5)):
+                if np.nanmedian(np.abs(x[overlap] - old['x'][overlap])) < 9:
+                    duplicate = True
+                    break
+        if duplicate:
+            continue
+        candidates.append({'x': x, 'valid': valid, 'supported': supported,
+                           'length': int(valid.sum()), 'center': float(np.nanmedian(x))})
+    accepted = []
+    for item in sorted(candidates, key=lambda c: c['length'], reverse=True):
+        duplicate = False
+        for old in accepted:
+            overlap = item['valid'] & old['valid']
+            if overlap.sum() > min(15, item['length'] * .35):
+                if np.nanmedian(np.abs(item['x'][overlap] - old['x'][overlap])) < 10:
+                    duplicate = True
+                    break
+        if not duplicate:
+            accepted.append(item)
+        if len(accepted) >= maximum:
+            break
+    accepted.sort(key=lambda c: c['center'])
+    for i, item in enumerate(accepted, 1):
+        item['name'] = f'Fine {i}'
+    return accepted
+
+
 def plot_boundaries(clean, found, selected):
     h, w = clean.shape[:2]
     fig = go.Figure(go.Image(z=clean))
     colors = ['#00D8FF', '#FFE000', '#00EA73', '#FF3A90', '#A269FF', '#FF9200', '#FFFFFF']
     for i, b in enumerate(found):
-        color = colors[i % len(colors)]
+        fine = b['name'].startswith('Fine')
+        color = '#E040FB' if fine else colors[i % len(colors)]
         for supported, dash in [(True, 'solid'), (False, 'dash')]:
             active = b['valid'] & np.isfinite(b['x']) & (b['supported'] == supported)
             changes = np.diff(np.r_[False, active, False].astype(int))
             for a, e in zip(np.flatnonzero(changes == 1), np.flatnonzero(changes == -1)):
                 if e - a > 1:
-                    fig.add_trace(go.Scatter(x=b['x'][a:e], y=np.arange(a, e), mode='lines', line=dict(color=color, width=4 if b['name'] in selected else 2, dash=dash), showlegend=False, hoverinfo='skip'))
+                    fig.add_trace(go.Scatter(x=b['x'][a:e], y=np.arange(a, e), mode='lines',
+                        line=dict(color=color, width=3 if b['name'] in selected else (1.5 if fine else 2), dash=dash),
+                        showlegend=False, hoverinfo='skip'))
         rows = np.flatnonzero(b['valid'])
         if len(rows):
-            y = int(rows[min(len(rows) - 1, 10 + i * 8)])
-            fig.add_annotation(x=float(b['x'][y]), y=y, text=str(i + 1), showarrow=False, bgcolor=color, font=dict(color='black', size=12))
-    fig.update_layout(height=690, title='Solid: image-supported | Dashed: interpolated', margin=dict(l=5, r=5, t=35, b=5))
+            y = int(rows[min(len(rows) - 1, 10 + (i % 5) * 8)])
+            fig.add_annotation(x=float(b['x'][y]), y=y,
+                text=b['name'].replace('Boundary ', '').replace('Fine ', 'F'),
+                showarrow=False, bgcolor=color, font=dict(color='black', size=12))
+    fig.update_layout(height=690, title='Main lines: colored | Fine segments: purple | Dashed: interpolated',
+                      margin=dict(l=5, r=5, t=35, b=5))
     fig.update_xaxes(visible=False, range=[0, w])
     fig.update_yaxes(visible=False, range=[h, 0], scaleanchor='x', scaleratio=1)
     return fig
@@ -206,16 +275,18 @@ try:
     panel = crop_panel(load_image(uploaded))
     cleaned, artifact = clean_artifacts(panel)
     score = gradient_score(cleaned, artifact)
-    boundaries = detect_non_crossing(score, artifact)
+    primary = detect_non_crossing(score, artifact)
+    fine = detect_sensitive_segments(cleaned, artifact, primary)
+    boundaries = primary + fine
 except Exception as exc:
     st.error(f'Processing failed: {exc}')
     st.stop()
-
 with st.expander('Inspect guideline removal', expanded=True):
     c1, c2, c3 = st.columns(3)
     c1.image(panel, caption='Original panel', use_container_width=True)
     c2.image(cleaned, caption='Cleaned image', use_container_width=True)
     c3.image(artifact, caption='Mask: white = removed', use_container_width=True)
+st.caption(f'Main boundaries: {len(primary)} | Additional fine segments: {len(fine)}. Fine segments are not extended through missing tissue.')
 if len(boundaries) < 2:
     st.warning('Not enough boundary candidates. Inspect the cleaned image and mask.')
     st.stop()
@@ -235,7 +306,7 @@ separation = np.abs(b['x'] - a['x'])
 valid = a['valid'] & b['valid'] & np.isfinite(separation) & (separation >= 3)
 supported = valid & a['supported'] & b['supported']
 if valid.sum() < 10:
-    st.warning('No sufficiently long shared region between these boundaries.')
+    st.warning('Selected segments do not overlap sufficiently. Choose longer segments or main boundaries.')
     st.stop()
 cal = st.number_input('Calibration (µm/pixel; 0 = pixels)', min_value=0.0, value=0.0, step=.1, format='%.4f')
 scale = cal if cal > 0 else 1.0
@@ -256,8 +327,12 @@ c2.metric('Image-supported mean ± SD', describe(measured))
 c3.metric('Positions with interpolation', f'{100 * (1 - supported[valid].mean()):.1f}%')
 fig = go.Figure(go.Scatter(x=rows, y=values, mode='lines', name='Thickness'))
 fig.add_hline(y=float(np.mean(values)), line_dash='dash', line_color='red')
-fig.update_layout(title='Thickness profile', xaxis_title='Vertical image position (pixels)', yaxis_title=f'Thickness ({unit})', height=380, margin=dict(l=40, r=20, t=45, b=40))
+fig.update_layout(title='Thickness profile', xaxis_title='Vertical image position (pixels)',
+                  yaxis_title=f'Thickness ({unit})', height=380, margin=dict(l=40, r=20, t=45, b=40))
 st.plotly_chart(fig, use_container_width=True)
-results = pd.DataFrame({'row_pixel': rows, 'boundary_A_x_pixel': a['x'][valid], 'boundary_B_x_pixel': b['x'][valid], 'thickness': values, 'unit': unit, 'both_image_supported': supported[valid]})
-st.download_button('Download measurements CSV', results.to_csv(index=False).encode('utf-8'), file_name='sclera_thickness.csv', mime='text/csv')
-st.caption('Non-crossing is enforced during tracing. Review the image overlay: detected paths are candidates, not confirmed anatomical interfaces.')
+results = pd.DataFrame({'row_pixel': rows, 'boundary_A_x_pixel': a['x'][valid],
+                        'boundary_B_x_pixel': b['x'][valid], 'thickness': values,
+                        'unit': unit, 'both_image_supported': supported[valid]})
+st.download_button('Download measurements CSV', results.to_csv(index=False).encode('utf-8'),
+                   file_name='sclera_thickness.csv', mime='text/csv')
+st.caption('Main boundaries are unchanged. Fine segments are independent candidates, not forced continuations. Verify the overlay before using measurements.')
