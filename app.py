@@ -6,6 +6,7 @@ import streamlit as st
 from PIL import Image, ImageOps
 from scipy.interpolate import PchipInterpolator
 from scipy.ndimage import gaussian_filter1d, median_filter
+from scipy.signal import find_peaks
 
 st.set_page_config(page_title="Sclera thickness", layout="wide")
 st.title("Sclera thickness analysis")
@@ -77,13 +78,70 @@ def clean_artifacts(panel):
 
 def gradient_score(clean, mask):
     gray = cv2.cvtColor(clean, cv2.COLOR_RGB2GRAY)
-    enhanced = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
-    smooth = cv2.GaussianBlur(enhanced, (0, 0), 1.7)
-    score = np.abs(cv2.Sobel(smooth, cv2.CV_32F, 1, 0, ksize=3))
-    score = cv2.GaussianBlur(score, (0, 0), 1.3)
-    score = np.clip(score / max(float(np.percentile(score, 99)), 1e-6), 0, 1)
-    score[mask > 0] = 0
+    enhanced = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8)).apply(gray)
+    # Multiple spatial scales capture sharp edges and subtle broad interfaces.
+    maps = []
+    for sigma in (1.0, 2.8, 6.0):
+        blurred = cv2.GaussianBlur(enhanced, (0, 0), sigma)
+        grad = np.abs(cv2.Sobel(blurred, cv2.CV_32F, 1, 0, ksize=3))
+        grad = cv2.GaussianBlur(grad, (0, 0), 1.0)
+        grad = np.clip(grad / max(float(np.percentile(grad, 99.2)), 1e-6), 0, 1)
+        maps.append(grad)
+    score = .40 * maps[0] + .35 * maps[1] + .25 * maps[2]
+    score[cv2.dilate(mask, np.ones((5, 5), np.uint8)) > 0] = 0
     return score
+
+
+def find_seed_positions(score, maximum=16):
+    h, w = score.shape
+    margin = max(8, int(w * .025))
+    # Median across rows suppresses isolated bright structures and favors
+    # persistent vertical interfaces, even when part of a line is ruptured.
+    profile = .60 * np.percentile(score, 70, axis=0) + .40 * np.mean(score, axis=0)
+    profile = gaussian_filter1d(profile, 5)
+    profile[:margin] = 0
+    profile[-margin:] = 0
+    min_distance = max(11, int(w * .025))
+    peaks, _ = find_peaks(profile, distance=min_distance, prominence=max(.012, float(np.max(profile)) * .035))
+    if len(peaks) == 0:
+        return []
+    # Retain more candidates, including faint but spatially persistent edges.
+    ranked = sorted(peaks, key=lambda x: profile[x], reverse=True)[:maximum]
+    return sorted(int(x) for x in ranked)
+
+
+def trace_in_band(score, low, high, seed, step=5, penalty=.08):
+    h, w = score.shape
+    low = max(0, int(low))
+    high = min(w, int(high))
+    if high - low < 5:
+        return None
+    # Every path stays in its own non-overlapping x band.
+    band = score[:, low:high]
+    width = band.shape[1]
+    dp = np.full((h, width), -1e12, np.float32)
+    back = np.zeros((h, width), np.int8)
+    xs = np.arange(width)
+    seed_local = int(np.clip(seed - low, 0, width - 1))
+    dp[0] = band[0] - .003 * np.abs(xs - seed_local)
+    for y in range(1, h):
+        best = np.full(width, -1e12, np.float32)
+        best_step = np.zeros(width, np.int8)
+        for off in range(-step, step + 1):
+            source = xs - off
+            good = (source >= 0) & (source < width)
+            candidate = np.full(width, -1e12, np.float32)
+            candidate[good] = dp[y - 1, source[good]] - penalty * abs(off) ** 1.5
+            better = candidate > best
+            best[better] = candidate[better]
+            best_step[better] = off
+        dp[y] = band[y] + best - .0008 * np.abs(xs - seed_local)
+        back[y] = best_step
+    path = np.zeros(h, np.float32)
+    path[-1] = int(np.argmax(dp[-1]))
+    for y in range(h - 1, 0, -1):
+        path[y - 1] = path[y] - back[y, int(path[y])]
+    return path + low
 
 
 def trace_with_fence(score, fence=None, spacing=8, step=5, penalty=.10):
@@ -147,30 +205,33 @@ def reconstruct(path, score, artifact):
     return {"x": x, "valid": valid, "supported": supported, "path": path}
 
 
-def detect_non_crossing(score, artifact, maximum=7, spacing=8):
+def detect_non_crossing(score, artifact, maximum=16, spacing=6):
     h, w = score.shape
+    seeds = find_seed_positions(score, maximum=maximum)
+    if not seeds:
+        return []
+    # Partition the image into disjoint regions. This is a hard guarantee
+    # against crossings or identity swaps between candidate tracks.
+    cuts = [max(5, int(w * .02))]
+    cuts.extend(int((seeds[i] + seeds[i + 1]) / 2) for i in range(len(seeds) - 1))
+    cuts.append(w - max(5, int(w * .02)))
     found = []
-    fence = np.full(h, -spacing - 1, dtype=float)
-    for _ in range(maximum):
-        working = score.copy()
-        for y in range(h):
-            start = max(0, int(np.ceil(fence[y] + spacing)))
-            if start < w:
-                distance = np.arange(w - start)
-                working[y, start:] *= .68 + .32 * np.exp(-distance / 90.0)
-        path = trace_with_fence(working, fence, spacing=spacing)
+    for i, seed in enumerate(seeds):
+        left = cuts[i] + (spacing // 2 if i else 0)
+        right = cuts[i + 1] - (spacing // 2 if i < len(seeds) - 1 else 0)
+        path = trace_in_band(score, left, right, seed)
         if path is None:
-            break
+            continue
         item = reconstruct(path, score, artifact)
-        fence = path.astype(float)
-        if item is not None:
-            found.append(item)
-    for i, item in enumerate(found):
-        if i:
-            safe = np.isfinite(item['x']) & (item['x'] >= found[i - 1]['path'] + spacing * .5)
-            item['valid'] &= safe
-            item['supported'] &= item['valid']
-        item['name'] = f'Boundary {i + 1}'
+        if item is None:
+            continue
+        # Avoid promoting extremely weak/noisy tracks to real boundaries.
+        if item['supported'].mean() < .055:
+            continue
+        item['seed'] = seed
+        found.append(item)
+    for i, item in enumerate(found, 1):
+        item['name'] = f'Boundary {i}'
     return found
 
 
