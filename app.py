@@ -110,38 +110,67 @@ def find_seed_positions(score, maximum=16):
     return sorted(int(x) for x in ranked)
 
 
-def trace_in_band(score, low, high, seed, step=5, penalty=.08):
+def trace_in_band(score, low, high, seed, step=3, penalty=.14):
+    """Track near a seed, never across a broad tissue region."""
     h, w = score.shape
-    low = max(0, int(low))
-    high = min(w, int(high))
+    # The old wide band let a path wander across an unrelated layer.
+    # Restrict displacement from the seeded interface to 26 pixels.
+    radius = max(10, min(26, int(w * .055)))
+    low = max(0, int(low), int(seed - radius))
+    high = min(w, int(high), int(seed + radius + 1))
     if high - low < 5:
         return None
-    # Every path stays in its own non-overlapping x band.
     band = score[:, low:high]
     width = band.shape[1]
-    dp = np.full((h, width), -1e12, np.float32)
-    back = np.zeros((h, width), np.int8)
     xs = np.arange(width)
     seed_local = int(np.clip(seed - low, 0, width - 1))
-    dp[0] = band[0] - .003 * np.abs(xs - seed_local)
-    for y in range(1, h):
-        best = np.full(width, -1e12, np.float32)
-        best_step = np.zeros(width, np.int8)
-        for off in range(-step, step + 1):
-            source = xs - off
-            good = (source >= 0) & (source < width)
-            candidate = np.full(width, -1e12, np.float32)
-            candidate[good] = dp[y - 1, source[good]] - penalty * abs(off) ** 1.5
-            better = candidate > best
-            best[better] = candidate[better]
-            best_step[better] = off
-        dp[y] = band[y] + best - .0008 * np.abs(xs - seed_local)
-        back[y] = best_step
-    path = np.zeros(h, np.float32)
-    path[-1] = int(np.argmax(dp[-1]))
-    for y in range(h - 1, 0, -1):
-        path[y - 1] = path[y] - back[y, int(path[y])]
-    return path + low
+    # Begin at a row with actual gradient support close to the seed.
+    center = h // 2
+    search_rows = np.arange(max(0, center - h // 3), min(h, center + h // 3))
+    anchor = int(search_rows[np.argmax(band[search_rows, seed_local])])
+    def walk(row_sequence):
+        dp = np.full(width, -1e10, np.float32)
+        dp[seed_local] = band[anchor, seed_local]
+        output = {}
+        previous = seed_local
+        for y in row_sequence:
+            new = np.full(width, -1e10, np.float32)
+            for offset in range(-step, step + 1):
+                target = xs + offset
+                ok = (target >= 0) & (target < width)
+                np.maximum.at(new, target[ok], dp[ok] - penalty * abs(offset) ** 1.5)
+            # Strong preference for the original interface, not just any edge.
+            dp = new + band[y] - .012 * np.abs(xs - seed_local)
+            previous = int(np.argmax(dp))
+            output[y] = previous + low
+        return output
+    # Use dynamic programming with backtracking separately in both directions.
+    path = np.full(h, float(seed), dtype=np.float32)
+    for sequence in (list(range(anchor + 1, h)), list(range(anchor - 1, -1, -1))):
+        if not sequence:
+            continue
+        dp = np.full(width, -1e10, np.float32)
+        dp[seed_local] = band[anchor, seed_local]
+        pointers = []
+        for y in sequence:
+            best = np.full(width, -1e10, np.float32)
+            back = np.zeros(width, np.int8)
+            for offset in range(-step, step + 1):
+                src = xs - offset
+                ok = (src >= 0) & (src < width)
+                candidate = np.full(width, -1e10, np.float32)
+                candidate[ok] = dp[src[ok]] - penalty * abs(offset) ** 1.5
+                better = candidate > best
+                best[better] = candidate[better]
+                back[better] = offset
+            dp = best + band[y] - .012 * np.abs(xs - seed_local)
+            pointers.append(back)
+        position = int(np.argmax(dp))
+        for y, back in zip(reversed(sequence), reversed(pointers)):
+            path[y] = position + low
+            position -= int(back[position])
+    path[anchor] = seed_local + low
+    return path
 
 
 def trace_with_fence(score, fence=None, spacing=8, step=5, penalty=.10):
@@ -199,9 +228,14 @@ def reconstruct(path, score, artifact):
     if len(anchors) < 12:
         return None
     valid = (rows >= anchors[0]) & (rows <= anchors[-1])
+    # Only bridge short interruptions. Long missing sections remain unmeasured.
+    for first, second in zip(anchors[:-1], anchors[1:]):
+        if second - first > 55:
+            valid[first + 1:second] = False
     x = np.full(h, np.nan)
-    x[valid] = PchipInterpolator(anchors, path[anchors])(rows[valid])
-    x[valid] = gaussian_filter1d(x[valid], 2)
+    fitted = PchipInterpolator(anchors, path[anchors])(rows)
+    fitted = gaussian_filter1d(fitted, 2)
+    x[valid] = fitted[valid]
     return {"x": x, "valid": valid, "supported": supported, "path": path}
 
 
