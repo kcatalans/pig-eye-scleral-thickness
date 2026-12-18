@@ -40,28 +40,28 @@ def clean_artifacts(panel):
                             minLineLength=max(55, int(min(h, w) * .20)), maxLineGap=28)
     if lines is not None:
 
-    # Normalize OpenCV output to one row per line.
-    lines = np.asarray(lines).reshape(-1, 4)
-
-    for line in lines:
-        x1, y1, x2, y2 = map(int, line)
-            dx, dy = abs(x2-x1), abs(y2-y1)
-            # A straight guideline must be near-horizontal or near-vertical.
-            if dx > .24*w and dy <= 3:
-                yy = int(round((y1+y2)/2))
-                # Confirm thin bright center against adjacent background at several points.
-                sample_x = np.linspace(max(3,min(x1,x2)), min(w-4,max(x1,x2)), 25).astype(int)
-                if len(sample_x) and 3 <= yy < h-3:
-                    contrast = gray[yy,sample_x].astype(float) - .5*(gray[yy-3,sample_x].astype(float)+gray[yy+3,sample_x].astype(float))
-                    if np.percentile(contrast, 60) > 18:
-                        cv2.line(mask, (0,yy), (w-1,yy), 255, 3)
-            elif dy > .35*h and dx <= 3:
-                xx = int(round((x1+x2)/2))
-                sample_y = np.linspace(max(3,min(y1,y2)), min(h-4,max(y1,y2)), 25).astype(int)
-                if len(sample_y) and 3 <= xx < w-3:
-                    contrast = gray[sample_y,xx].astype(float) - .5*(gray[sample_y,xx-3].astype(float)+gray[sample_y,xx+3].astype(float))
-                    if np.percentile(contrast, 60) > 18:
-                        cv2.line(mask, (xx,0), (xx,h-1), 255, 3)
+        # Normalize OpenCV output to one row per line.
+        lines = np.asarray(lines).reshape(-1, 4)
+    
+        for line in lines:
+            x1, y1, x2, y2 = map(int, line)
+                dx, dy = abs(x2-x1), abs(y2-y1)
+                # A straight guideline must be near-horizontal or near-vertical.
+                if dx > .24*w and dy <= 3:
+                    yy = int(round((y1+y2)/2))
+                    # Confirm thin bright center against adjacent background at several points.
+                    sample_x = np.linspace(max(3,min(x1,x2)), min(w-4,max(x1,x2)), 25).astype(int)
+                    if len(sample_x) and 3 <= yy < h-3:
+                        contrast = gray[yy,sample_x].astype(float) - .5*(gray[yy-3,sample_x].astype(float)+gray[yy+3,sample_x].astype(float))
+                        if np.percentile(contrast, 60) > 18:
+                            cv2.line(mask, (0,yy), (w-1,yy), 255, 3)
+                elif dy > .35*h and dx <= 3:
+                    xx = int(round((x1+x2)/2))
+                    sample_y = np.linspace(max(3,min(y1,y2)), min(h-4,max(y1,y2)), 25).astype(int)
+                    if len(sample_y) and 3 <= xx < w-3:
+                        contrast = gray[sample_y,xx].astype(float) - .5*(gray[sample_y,xx-3].astype(float)+gray[sample_y,xx+3].astype(float))
+                        if np.percentile(contrast, 60) > 18:
+                            cv2.line(mask, (xx,0), (xx,h-1), 255, 3)
     # Also find faint thin lines by row/column statistics. Only mask narrow peaks.
     for axis in (0, 1):
         profile = gray.astype(float).mean(axis=axis)
