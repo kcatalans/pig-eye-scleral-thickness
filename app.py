@@ -78,99 +78,13 @@ def clean_artifacts(panel):
 
 def gradient_score(clean, mask):
     gray = cv2.cvtColor(clean, cv2.COLOR_RGB2GRAY)
-    enhanced = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8)).apply(gray)
-    # Multiple spatial scales capture sharp edges and subtle broad interfaces.
-    maps = []
-    for sigma in (1.0, 2.8, 6.0):
-        blurred = cv2.GaussianBlur(enhanced, (0, 0), sigma)
-        grad = np.abs(cv2.Sobel(blurred, cv2.CV_32F, 1, 0, ksize=3))
-        grad = cv2.GaussianBlur(grad, (0, 0), 1.0)
-        grad = np.clip(grad / max(float(np.percentile(grad, 99.2)), 1e-6), 0, 1)
-        maps.append(grad)
-    score = .40 * maps[0] + .35 * maps[1] + .25 * maps[2]
-    score[cv2.dilate(mask, np.ones((5, 5), np.uint8)) > 0] = 0
+    enhanced = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
+    smooth = cv2.GaussianBlur(enhanced, (0, 0), 1.7)
+    score = np.abs(cv2.Sobel(smooth, cv2.CV_32F, 1, 0, ksize=3))
+    score = cv2.GaussianBlur(score, (0, 0), 1.3)
+    score = np.clip(score / max(float(np.percentile(score, 99)), 1e-6), 0, 1)
+    score[mask > 0] = 0
     return score
-
-
-def find_seed_positions(score, maximum=16):
-    h, w = score.shape
-    margin = max(8, int(w * .025))
-    # Median across rows suppresses isolated bright structures and favors
-    # persistent vertical interfaces, even when part of a line is ruptured.
-    profile = .60 * np.percentile(score, 70, axis=0) + .40 * np.mean(score, axis=0)
-    profile = gaussian_filter1d(profile, 5)
-    profile[:margin] = 0
-    profile[-margin:] = 0
-    min_distance = max(11, int(w * .025))
-    peaks, _ = find_peaks(profile, distance=min_distance, prominence=max(.012, float(np.max(profile)) * .035))
-    if len(peaks) == 0:
-        return []
-    # Retain more candidates, including faint but spatially persistent edges.
-    ranked = sorted(peaks, key=lambda x: profile[x], reverse=True)[:maximum]
-    return sorted(int(x) for x in ranked)
-
-
-def trace_in_band(score, low, high, seed, step=3, penalty=.14):
-    """Track near a seed, never across a broad tissue region."""
-    h, w = score.shape
-    # The old wide band let a path wander across an unrelated layer.
-    # Restrict displacement from the seeded interface to 26 pixels.
-    radius = max(10, min(26, int(w * .055)))
-    low = max(0, int(low), int(seed - radius))
-    high = min(w, int(high), int(seed + radius + 1))
-    if high - low < 5:
-        return None
-    band = score[:, low:high]
-    width = band.shape[1]
-    xs = np.arange(width)
-    seed_local = int(np.clip(seed - low, 0, width - 1))
-    # Begin at a row with actual gradient support close to the seed.
-    center = h // 2
-    search_rows = np.arange(max(0, center - h // 3), min(h, center + h // 3))
-    anchor = int(search_rows[np.argmax(band[search_rows, seed_local])])
-    def walk(row_sequence):
-        dp = np.full(width, -1e10, np.float32)
-        dp[seed_local] = band[anchor, seed_local]
-        output = {}
-        previous = seed_local
-        for y in row_sequence:
-            new = np.full(width, -1e10, np.float32)
-            for offset in range(-step, step + 1):
-                target = xs + offset
-                ok = (target >= 0) & (target < width)
-                np.maximum.at(new, target[ok], dp[ok] - penalty * abs(offset) ** 1.5)
-            # Strong preference for the original interface, not just any edge.
-            dp = new + band[y] - .012 * np.abs(xs - seed_local)
-            previous = int(np.argmax(dp))
-            output[y] = previous + low
-        return output
-    # Use dynamic programming with backtracking separately in both directions.
-    path = np.full(h, float(seed), dtype=np.float32)
-    for sequence in (list(range(anchor + 1, h)), list(range(anchor - 1, -1, -1))):
-        if not sequence:
-            continue
-        dp = np.full(width, -1e10, np.float32)
-        dp[seed_local] = band[anchor, seed_local]
-        pointers = []
-        for y in sequence:
-            best = np.full(width, -1e10, np.float32)
-            back = np.zeros(width, np.int8)
-            for offset in range(-step, step + 1):
-                src = xs - offset
-                ok = (src >= 0) & (src < width)
-                candidate = np.full(width, -1e10, np.float32)
-                candidate[ok] = dp[src[ok]] - penalty * abs(offset) ** 1.5
-                better = candidate > best
-                best[better] = candidate[better]
-                back[better] = offset
-            dp = best + band[y] - .012 * np.abs(xs - seed_local)
-            pointers.append(back)
-        position = int(np.argmax(dp))
-        for y, back in zip(reversed(sequence), reversed(pointers)):
-            path[y] = position + low
-            position -= int(back[position])
-    path[anchor] = seed_local + low
-    return path
 
 
 def trace_with_fence(score, fence=None, spacing=8, step=5, penalty=.10):
@@ -228,10 +142,6 @@ def reconstruct(path, score, artifact):
     if len(anchors) < 12:
         return None
     valid = (rows >= anchors[0]) & (rows <= anchors[-1])
-    # Only bridge short interruptions. Long missing sections remain unmeasured.
-    for first, second in zip(anchors[:-1], anchors[1:]):
-        if second - first > 55:
-            valid[first + 1:second] = False
     x = np.full(h, np.nan)
     fitted = PchipInterpolator(anchors, path[anchors])(rows)
     fitted = gaussian_filter1d(fitted, 2)
@@ -239,33 +149,31 @@ def reconstruct(path, score, artifact):
     return {"x": x, "valid": valid, "supported": supported, "path": path}
 
 
-def detect_non_crossing(score, artifact, maximum=16, spacing=6):
+def detect_non_crossing(score, artifact, maximum=7, spacing=8):
+    # Restore the previously successful left-to-right fenced tracker.
     h, w = score.shape
-    seeds = find_seed_positions(score, maximum=maximum)
-    if not seeds:
-        return []
-    # Partition the image into disjoint regions. This is a hard guarantee
-    # against crossings or identity swaps between candidate tracks.
-    cuts = [max(5, int(w * .02))]
-    cuts.extend(int((seeds[i] + seeds[i + 1]) / 2) for i in range(len(seeds) - 1))
-    cuts.append(w - max(5, int(w * .02)))
     found = []
-    for i, seed in enumerate(seeds):
-        left = cuts[i] + (spacing // 2 if i else 0)
-        right = cuts[i + 1] - (spacing // 2 if i < len(seeds) - 1 else 0)
-        path = trace_in_band(score, left, right, seed)
+    fence = np.full(h, -spacing - 1, dtype=float)
+    for _ in range(maximum):
+        working = score.copy()
+        for y in range(h):
+            start = max(0, int(np.ceil(fence[y] + spacing)))
+            if start < w:
+                distance = np.arange(w - start)
+                working[y, start:] *= .68 + .32 * np.exp(-distance / 90.0)
+        path = trace_with_fence(working, fence, spacing=spacing)
         if path is None:
-            continue
+            break
         item = reconstruct(path, score, artifact)
-        if item is None:
-            continue
-        # Avoid promoting extremely weak/noisy tracks to real boundaries.
-        if item['supported'].mean() < .055:
-            continue
-        item['seed'] = seed
-        found.append(item)
-    for i, item in enumerate(found, 1):
-        item['name'] = f'Boundary {i}'
+        fence = path.astype(float)
+        if item is not None:
+            found.append(item)
+    for i, item in enumerate(found):
+        if i:
+            safe = np.isfinite(item['x']) & (item['x'] >= found[i - 1]['path'] + spacing * .5)
+            item['valid'] &= safe
+            item['supported'] &= item['valid']
+        item['name'] = f'Boundary {i + 1}'
     return found
 
 
